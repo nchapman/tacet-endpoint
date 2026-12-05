@@ -87,6 +87,15 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+      - name: Live loopback SSDP interoperability
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          TACET_ENDPOINT_TEST_SSDP: '1'
+          TACET_ENDPOINT_BIN: ${{ github.workspace }}/target/debug/tacet-endpoint
+        run: |
+          cargo build --locked --bin tacet-endpoint
+          cd interop
+          pipx run --spec uv==0.12.14 uv run --frozen python -m unittest -v test_discovery
       - name: Package release archive
         shell: bash
         env:

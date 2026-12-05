@@ -237,14 +237,6 @@ fn receiver_loop(
     cancel: Arc<AtomicBool>,
     ev_tx: tokio_mpsc::UnboundedSender<SongcastEvent>,
 ) {
-    let report_error = |message| {
-        if !cancel.load(Ordering::Acquire) {
-            let _ = ev_tx.send(SongcastEvent::Error {
-                generation,
-                message,
-            });
-        }
-    };
     let cfg = ReceiverConfig {
         interface,
         ..ReceiverConfig::default()
@@ -252,17 +244,93 @@ fn receiver_loop(
     let mut receiver = match runtime.block_on(SongcastReceiver::connect(&uri, cfg)) {
         Ok(r) => r,
         Err(err) => {
-            report_error(err.to_string());
+            if !cancel.load(Ordering::Acquire) {
+                let _ = ev_tx.send(SongcastEvent::Error {
+                    generation,
+                    message: err.to_string(),
+                });
+            }
             return;
         }
     };
 
-    let _ = ev_tx.send(SongcastEvent::State {
+    receive_audio(
+        generation,
+        &cancel,
+        &ev_tx,
+        |spec| player.open_pcm(spec).map(|(_, stream)| stream),
+        || match receiver.try_recv() {
+            Err(tokio_mpsc::error::TryRecvError::Empty) => match runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(15), receiver.recv()).await
+            }) {
+                Ok(event) => event.ok_or(tokio_mpsc::error::TryRecvError::Disconnected),
+                Err(_) => Err(tokio_mpsc::error::TryRecvError::Empty),
+            },
+            result => result,
+        },
+    );
+    runtime.spawn(async move {
+        receiver.shutdown().await;
+    });
+}
+
+trait ReceiverOutput {
+    fn is_failed(&self) -> bool;
+    fn bit_depth(&self) -> u16;
+    fn underruns(&self) -> u64;
+    fn occupancy(&self) -> (usize, usize);
+    fn flush(&self);
+    fn write_silence_frames(&mut self, frames: usize) -> Result<(), String>;
+    fn write_q31(&mut self, samples: &[i32]) -> Result<(), String>;
+}
+
+impl ReceiverOutput for PcmStreamHandle {
+    fn is_failed(&self) -> bool {
+        self.is_failed()
+    }
+    fn bit_depth(&self) -> u16 {
+        self.active_output().sample_format.bit_depth()
+    }
+    fn underruns(&self) -> u64 {
+        self.underruns()
+    }
+    fn occupancy(&self) -> (usize, usize) {
+        (self.buffered_frames(), self.capacity_frames())
+    }
+    fn flush(&self) {
+        self.flush();
+    }
+    fn write_silence_frames(&mut self, frames: usize) -> Result<(), String> {
+        self.write_silence_frames(frames)
+    }
+    fn write_q31(&mut self, samples: &[i32]) -> Result<(), String> {
+        self.write_q31(samples)
+    }
+}
+
+fn receive_audio<S: ReceiverOutput>(
+    generation: u64,
+    cancel: &AtomicBool,
+    ev_tx: &tokio_mpsc::UnboundedSender<SongcastEvent>,
+    mut open: impl FnMut(PcmSpec) -> Result<S, String>,
+    mut poll: impl FnMut() -> Result<ReceiverEvent, tokio_mpsc::error::TryRecvError>,
+) {
+    let send = |event| {
+        if !cancel.load(Ordering::Acquire) {
+            let _ = ev_tx.send(event);
+        }
+    };
+    let report_error = |message| {
+        send(SongcastEvent::Error {
+            generation,
+            message,
+        })
+    };
+    send(SongcastEvent::State {
         generation,
         state: ReceiverState::Waiting,
     });
-
-    let mut stream: Option<PcmStreamHandle> = None;
+    let mut stream: Option<S> = None;
     let mut last_spec: Option<PcmSpec> = None;
     let mut last_details: Option<TrackDetails> = None;
     let mut playing = false;
@@ -276,27 +344,15 @@ fn receiver_loop(
 
     while !cancel.load(Ordering::Acquire) {
         // An idle receiver or a full ring can go indefinitely without another write.
-        if stream.as_ref().is_some_and(PcmStreamHandle::is_failed) {
+        if stream.as_ref().is_some_and(ReceiverOutput::is_failed) {
             report_error("audio output device failed or disconnected".into());
             break;
         }
-        let ev = match receiver.try_recv() {
-            Ok(ev) => Some(ev),
-            Err(tokio_mpsc::error::TryRecvError::Empty) => {
-                match runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_millis(15), receiver.recv()).await
-                }) {
-                    Ok(opt) => opt,
-                    Err(_) => continue,
-                }
-            }
-            Err(tokio_mpsc::error::TryRecvError::Disconnected) => None,
+        let ev = match poll() {
+            Ok(ev) => ev,
+            Err(tokio_mpsc::error::TryRecvError::Empty) => continue,
+            Err(tokio_mpsc::error::TryRecvError::Disconnected) => break,
         };
-
-        let Some(ev) = ev else {
-            break;
-        };
-
         match ev {
             ReceiverEvent::Audio {
                 frame,
@@ -313,7 +369,7 @@ fn receiver_loop(
                     }
                     if playing {
                         playing = false;
-                        let _ = ev_tx.send(SongcastEvent::State {
+                        send(SongcastEvent::State {
                             generation,
                             state: ReceiverState::Waiting,
                         });
@@ -329,9 +385,9 @@ fn receiver_loop(
                     u16::from(frame.channels.max(1)),
                     u16::from(frame.bit_depth.max(16)),
                 );
-                let bit_depth_ok = stream.as_ref().is_some_and(|s| {
-                    s.active_output().sample_format.bit_depth() >= spec.bits_per_sample
-                });
+                let bit_depth_ok = stream
+                    .as_ref()
+                    .is_some_and(|s| s.bit_depth() >= spec.bits_per_sample);
                 if !last_spec.is_some_and(|s| s.hardware_compatible(spec)) || !bit_depth_ok {
                     if cancel.load(Ordering::Acquire) {
                         break;
@@ -341,8 +397,8 @@ fn receiver_loop(
                     prebuffered = false;
                     drift_resampler = None;
                     pi_integral = 0.0;
-                    match player.open_pcm(spec) {
-                        Ok((_, handle)) => {
+                    match open(spec) {
+                        Ok(handle) => {
                             last_underruns = handle.underruns();
                             stream = Some(handle);
                             last_spec = Some(spec);
@@ -373,7 +429,7 @@ fn receiver_loop(
                 };
                 if last_details.as_ref() != Some(&details) {
                     last_details = Some(details.clone());
-                    let _ = ev_tx.send(SongcastEvent::Details {
+                    send(SongcastEvent::Details {
                         generation,
                         details,
                     });
@@ -381,7 +437,7 @@ fn receiver_loop(
 
                 if !playing {
                     playing = true;
-                    let _ = ev_tx.send(SongcastEvent::State {
+                    send(SongcastEvent::State {
                         generation,
                         state: ReceiverState::Playing,
                     });
@@ -390,7 +446,7 @@ fn receiver_loop(
                 let sec = (frame.sample_start / u64::from(frame.sample_rate)) as u32;
                 if sec != last_reported_sec {
                     last_reported_sec = sec;
-                    let _ = ev_tx.send(SongcastEvent::Time {
+                    send(SongcastEvent::Time {
                         generation,
                         seconds: sec,
                     });
@@ -419,13 +475,13 @@ fn receiver_loop(
                 if !q31_buf.is_empty()
                     && let Some(s) = stream.as_mut()
                 {
-                    let cap_frames = s.capacity_frames().max(1);
+                    let (buf_frames, capacity) = s.occupancy();
+                    let cap_frames = capacity.max(1);
                     let cur_underruns = s.underruns();
                     if cur_underruns > last_underruns {
                         last_underruns = cur_underruns;
                         pi_integral = 0.0;
                     }
-                    let buf_frames = s.buffered_frames();
                     // Overrun guard: if ringbuffer exceeds 85% capacity, drop this chunk
                     // rather than accumulating unbounded multi-room latency or stalling UDP.
                     if buf_frames * 100 >= cap_frames * 85 {
@@ -466,14 +522,14 @@ fn receiver_loop(
                 }
             }
             ReceiverEvent::Track(t) => {
-                let _ = ev_tx.send(SongcastEvent::Track {
+                send(SongcastEvent::Track {
                     generation,
                     uri: t.uri,
                     metadata: t.metadata,
                 });
             }
             ReceiverEvent::Metatext(m) => {
-                let _ = ev_tx.send(SongcastEvent::Metatext {
+                send(SongcastEvent::Metatext {
                     generation,
                     metatext: m.metatext,
                 });
@@ -492,13 +548,187 @@ fn receiver_loop(
 
     // Release hardware output stream immediately before async Songcast Leave.
     drop(stream);
-    if !cancel.load(Ordering::Acquire) {
-        let _ = ev_tx.send(SongcastEvent::State {
-            generation,
-            state: ReceiverState::Stopped,
-        });
-    }
-    runtime.spawn(async move {
-        receiver.shutdown().await;
+    send(SongcastEvent::State {
+        generation,
+        state: ReceiverState::Stopped,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openhome_songcast::{AudioFlags, OhmAudio};
+    use std::cell::Cell;
+    use tokio_mpsc::error::TryRecvError;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Failure {
+        Prebuffer,
+        Idle,
+        Overrun,
+    }
+
+    struct Output<'a> {
+        failure: Failure,
+        failed: &'a Cell<bool>,
+        cancel_on_failure: bool,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Output<'_> {
+        fn failure_detected(&self) {
+            if self.cancel_on_failure {
+                self.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl ReceiverOutput for Output<'_> {
+        fn bit_depth(&self) -> u16 {
+            16
+        }
+        fn underruns(&self) -> u64 {
+            0
+        }
+        fn flush(&self) {
+            panic!("unexpected flush");
+        }
+        fn is_failed(&self) -> bool {
+            if self.failed.get() {
+                self.failure_detected();
+            }
+            self.failed.get()
+        }
+        fn occupancy(&self) -> (usize, usize) {
+            if self.failure == Failure::Overrun {
+                // Device dies after the health check, just as the worker drops a full-ring packet.
+                self.failed.set(true);
+                (100, 100)
+            } else {
+                (0, 100)
+            }
+        }
+        fn write_silence_frames(&mut self, frames: usize) -> Result<(), String> {
+            assert!(self.failure == Failure::Prebuffer && frames > 0);
+            self.failure_detected();
+            Err("silence write failed".into())
+        }
+        fn write_q31(&mut self, _: &[i32]) -> Result<(), String> {
+            assert!(self.failure == Failure::Idle, "unexpected payload write");
+            Ok(())
+        }
+    }
+
+    fn audio(prebuffer: bool) -> ReceiverEvent {
+        ReceiverEvent::Audio {
+            frame: OhmAudio {
+                flags: AudioFlags(0),
+                samples: 1,
+                frame: 0,
+                network_timestamp: 0,
+                media_latency: 0,
+                media_timestamp: 0,
+                sample_start: 0,
+                samples_total: 0,
+                sample_rate: 48_000,
+                bit_rate: 0,
+                volume_offset: 0,
+                bit_depth: 16,
+                channels: 1,
+                codec: "PCM".into(),
+                audio: vec![0, 1],
+            },
+            playout_at: Instant::now()
+                + if prebuffer {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
+                },
+            skew_ppm: 0.0,
+        }
+    }
+
+    fn check_failure(failure: Failure, cancel_on_failure: bool) {
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let cancel = AtomicBool::new(false);
+        let failed = Cell::new(false);
+        let mut packet = Some(audio(failure == Failure::Prebuffer));
+        receive_audio(
+            42,
+            &cancel,
+            &tx,
+            |_| {
+                Ok(Output {
+                    failure,
+                    failed: &failed,
+                    cancel_on_failure,
+                    cancel: &cancel,
+                })
+            },
+            || {
+                if let Some(packet) = packet.take() {
+                    return Ok(packet);
+                }
+                if failure == Failure::Idle && !failed.replace(true) {
+                    return Err(TryRecvError::Empty);
+                }
+                panic!("worker polled for another packet after output failure");
+            },
+        );
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let [
+            SongcastEvent::State {
+                generation: 42,
+                state: ReceiverState::Waiting,
+            },
+            SongcastEvent::Details { generation: 42, .. },
+            SongcastEvent::State {
+                generation: 42,
+                state: ReceiverState::Playing,
+            },
+            SongcastEvent::Time {
+                generation: 42,
+                seconds: 0,
+            },
+            terminal @ ..,
+        ] = events.as_slice()
+        else {
+            panic!("unexpected receiver events: {events:?}");
+        };
+        if cancel_on_failure {
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(
+                terminal.is_empty(),
+                "unexpected cancellation events: {terminal:?}"
+            );
+        } else {
+            let expected = if failure == Failure::Prebuffer {
+                "silence write failed"
+            } else {
+                "audio output device failed or disconnected"
+            };
+            assert!(
+                matches!(terminal, [SongcastEvent::Error { generation: 42, message }, SongcastEvent::State { generation: 42, state: ReceiverState::Stopped }] if message == expected),
+                "unexpected failure events: {terminal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_prebuffer_failure_reports_error_unless_cancelled() {
+        check_failure(Failure::Prebuffer, false);
+        check_failure(Failure::Prebuffer, true);
+    }
+
+    #[test]
+    fn idle_device_failure_reports_error_unless_cancelled() {
+        check_failure(Failure::Idle, false);
+        check_failure(Failure::Idle, true);
+    }
+
+    #[test]
+    fn overrun_device_failure_reports_error_unless_cancelled() {
+        check_failure(Failure::Overrun, false);
+        check_failure(Failure::Overrun, true);
+    }
 }

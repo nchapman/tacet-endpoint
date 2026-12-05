@@ -14,9 +14,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use openhome_client::{EventListener, OpenHomeDevice};
+use openhome_client::{ClientError, EventListener, OpenHomeDevice, PlaylistClient};
 use openhome_core::urn::SERVICE_VOLUME_1;
-use openhome_core::{ReceiverState, SourceType, TransportState};
+use openhome_core::{Fault, ReceiverState, SourceType, TransportState};
 use tacet_endpoint::http::ControllerFilter;
 use tacet_endpoint::{EndpointConfig, RunningEndpoint, resolve_listen, resolve_udn};
 use tokio::net::{TcpListener, TcpStream};
@@ -235,6 +235,174 @@ async fn openhome_playlist_gapless_playback_and_volume() {
     assert_eq!(details.codec_name, "PCM");
     assert!(details.lossless);
 
+    endpoint.shutdown().await;
+    srv.abort();
+}
+
+async fn playlist_endpoint() -> (RunningEndpoint, OpenHomeDevice) {
+    let endpoint = RunningEndpoint::start(EndpointConfig {
+        listen: "127.0.0.1:0".into(),
+        no_ssdp: true,
+        no_sender: true,
+        audio_device: "null".into(),
+        quiet: true,
+        ..EndpointConfig::default()
+    })
+    .await
+    .unwrap();
+    let dev = OpenHomeDevice::connect(endpoint.openhome_url())
+        .await
+        .unwrap();
+    (endpoint, dev)
+}
+
+async fn wait_for_playing(playlist: &PlaylistClient) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while playlist.transport_state().await.unwrap() != TransportState::Playing {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("playlist did not reach Playing");
+}
+
+fn assert_fault(error: ClientError, code: u16) {
+    assert!(
+        matches!(&error, ClientError::Fault(f) if f.code == code),
+        "expected SOAP fault {code}, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn playlist_edits_invalidate_id_array_and_preserve_requested_read_order() {
+    let (endpoint, dev) = playlist_endpoint().await;
+    let playlist = dev.playlist().unwrap();
+    let (empty, _) = playlist.id_array().await.unwrap();
+    let uri = "http://127.0.0.1/track.wav";
+    let a = playlist.insert(0, uri, "A").await.unwrap();
+    let c = playlist.insert(a, uri, "C").await.unwrap();
+    let b = playlist.insert(a, uri, "B").await.unwrap();
+    let (full, ids) = playlist.id_array().await.unwrap();
+    assert_eq!(ids, [a, b, c]);
+    assert!(playlist.id_array_changed(empty).await.unwrap());
+
+    assert_fault(playlist.delete_id(0).await.unwrap_err(), Fault::INVALID_ID);
+    assert!(!playlist.id_array_changed(full).await.unwrap());
+    playlist.delete_id(b).await.unwrap();
+    assert!(playlist.id_array_changed(full).await.unwrap());
+    let (edited, ids) = playlist.id_array().await.unwrap();
+    assert_eq!(ids, [a, c]);
+    let entries = playlist.read_list(&[c, b, a]).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.id, e.metadata.as_str()))
+            .collect::<Vec<_>>(),
+        [(c, "C"), (a, "A")]
+    );
+
+    playlist.delete_all().await.unwrap();
+    assert!(playlist.id_array_changed(edited).await.unwrap());
+    let (cleared, ids) = playlist.id_array().await.unwrap();
+    assert!(ids.is_empty());
+    playlist.delete_all().await.unwrap();
+    assert!(!playlist.id_array_changed(cleared).await.unwrap());
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_playing_track_loads_successor_then_clears_info_and_time() {
+    let (endpoint, dev) = playlist_endpoint().await;
+    let playlist = dev.playlist().unwrap();
+    let info = dev.info().unwrap();
+    let time = dev.time().unwrap();
+    let (base, srv) = spawn_wav_server(
+        build_wav_bytes(8000, 8000 * 60, 440.0),
+        build_wav_bytes(16000, 16000 * 60, 880.0),
+    )
+    .await;
+    let a = playlist
+        .insert(0, &format!("{base}/a.wav"), "A")
+        .await
+        .unwrap();
+    let uri_b = format!("{base}/b.wav");
+    let b = playlist.insert(a, &uri_b, "B").await.unwrap();
+    playlist.play().await.unwrap();
+    wait_for_playing(&playlist).await;
+    assert_eq!(playlist.id().await.unwrap(), a);
+
+    playlist.delete_id(a).await.unwrap();
+    wait_for_playing(&playlist).await;
+    assert_eq!(playlist.id().await.unwrap(), b);
+    assert_eq!(info.track().await.unwrap(), (uri_b, "B".into()));
+    assert_eq!(info.details().await.unwrap().sample_rate, 16000);
+    assert_eq!(time.time().await.unwrap().duration, 60);
+
+    playlist.delete_id(b).await.unwrap();
+    assert_eq!(
+        playlist.transport_state().await.unwrap(),
+        TransportState::Stopped
+    );
+    assert_eq!(playlist.id().await.unwrap(), 0);
+    assert_eq!(info.track().await.unwrap(), (String::new(), String::new()));
+    let cleared = time.time().await.unwrap();
+    assert_eq!((cleared.duration, cleared.seconds), (0, 0));
+    endpoint.shutdown().await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn seek_index_wakes_playlist_and_relative_seek_respects_paused_position() {
+    let (endpoint, dev) = playlist_endpoint().await;
+    let playlist = dev.playlist().unwrap();
+    let product = dev.product().unwrap();
+    let time = dev.time().unwrap();
+    let (base, srv) = spawn_wav_server(build_wav_bytes(8000, 8000 * 60, 440.0), Vec::new()).await;
+    let uri = format!("{base}/a.wav");
+    let a = playlist.insert(0, &uri, "A").await.unwrap();
+    let b = playlist.insert(a, &uri, "B").await.unwrap();
+    product.set_source_index(1).await.unwrap();
+    product.set_standby(true).await.unwrap();
+    assert_fault(
+        playlist.seek_index(2).await.unwrap_err(),
+        Fault::INVALID_INDEX,
+    );
+    assert_eq!(product.source_index().await.unwrap(), 1);
+    assert!(product.standby().await.unwrap());
+
+    playlist.seek_index(1).await.unwrap();
+    wait_for_playing(&playlist).await;
+    assert_eq!(product.source_index().await.unwrap(), 0);
+    assert!(!product.standby().await.unwrap());
+    assert_eq!(playlist.id().await.unwrap(), b);
+    playlist.pause().await.unwrap();
+    playlist.seek_second_absolute(12).await.unwrap();
+    playlist.seek_second_relative(-5).await.unwrap();
+    assert_eq!(time.time().await.unwrap().seconds, 7);
+    assert_fault(
+        playlist.seek_second_absolute(61).await.unwrap_err(),
+        Fault::SEEK_FAILED,
+    );
+    assert_eq!(time.time().await.unwrap().seconds, 7);
+    playlist.seek_second_relative(-20).await.unwrap();
+    assert_eq!(time.time().await.unwrap().seconds, 0);
+    assert_eq!(
+        playlist.transport_state().await.unwrap(),
+        TransportState::Paused
+    );
+
+    playlist.play().await.unwrap();
+    wait_for_playing(&playlist).await;
+    product.set_standby(true).await.unwrap();
+    assert_eq!(
+        playlist.transport_state().await.unwrap(),
+        TransportState::Stopped
+    );
+    assert_eq!(playlist.id().await.unwrap(), b);
+    assert_fault(
+        playlist.seek_second_relative(1).await.unwrap_err(),
+        Fault::SEEK_FAILED,
+    );
     endpoint.shutdown().await;
     srv.abort();
 }

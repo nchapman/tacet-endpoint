@@ -1412,6 +1412,9 @@ mod tests {
     }
 
     fn check_pending_seek(successor_frames: usize, cannot_reopen: bool) {
+        // A WAV packet boundary, exactly representable in seconds at 8192 Hz.
+        const SEEK_FRAME: usize = 3456;
+        const SEEK_SECS: f64 = SEEK_FRAME as f64 / 8192.0;
         let dir = std::env::temp_dir().join(format!(
             "tacet-pending-seek-{}-{successor_frames}-{cannot_reopen}",
             std::process::id()
@@ -1453,7 +1456,7 @@ mod tests {
         let first_wav = fs::read(&first).unwrap();
         if cannot_reopen {
             fs::remove_file(&first).unwrap();
-            player.seek(0.5).unwrap();
+            player.seek(SEEK_SECS).unwrap();
             // The second queued boundary acknowledges the worker processed
             // the failed seek without flushing either buffered track.
             player.queue_next(third.to_str().unwrap());
@@ -1467,10 +1470,18 @@ mod tests {
                         && shared.is_draining()
                 });
             }
-            player.seek(0.5).unwrap();
+            player.seek(SEEK_SECS).unwrap();
             wait_until(|| player.position().position_secs > 0.0);
         }
-        let landed = (player.position().position_secs * 8192.0).round() as usize;
+        let expected_frame = if cannot_reopen { 0 } else { SEEK_FRAME };
+        assert_eq!(
+            player.position().position_secs,
+            expected_frame as f64 / 8192.0
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "transition announced while paused"
+        );
         player.play();
         for expected in [&next, &third] {
             let changed = events.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1485,7 +1496,7 @@ mod tests {
         ));
         player.close();
         let expected = [
-            &first_wav[44 + landed * 4..],
+            &first_wav[44 + expected_frame * 4..],
             &fs::read(next).unwrap()[44..],
             &fs::read(third).unwrap()[44..],
         ]
@@ -1601,47 +1612,51 @@ mod tests {
         write_test_wav(&wav1, 44_100, 4_410, 440.0); // 100 ms @ 44.1 kHz
         write_test_wav(&wav2, 48_000, 4_800, 880.0); // 100 ms @ 48 kHz
 
+        let pcm = dir.join("render.pcm");
+        let first_pcm = dir.join("first-stream.pcm");
         let (player, rx) = Player::new(EngineConfig {
-            audio_device: "null".into(),
+            audio_device: format!("pcm/{}", pcm.display()),
             exclusive: false,
             initial_volume: Some(100),
         })
         .unwrap();
 
         let sid = player.open(wav1.to_str().unwrap(), true).unwrap();
-        let ev = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let recv = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let ev = recv();
         assert!(
-            matches!(ev, PlaybackEvent::Ready { session_id, spec, .. } if session_id == sid && spec.sample_rate == 44_100)
+            matches!(&ev, PlaybackEvent::Ready { session_id, url, spec, active, .. }
+                if *session_id == sid && url == wav1.to_str().unwrap()
+                    && spec.sample_rate == 44_100 && active.sample_rate == 44_100),
+            "{ev:?}"
         );
-
+        // The sink recreates its path on stream open. Keep the first stream's
+        // file under another name so both renders survive reconfiguration.
+        fs::rename(&pcm, &first_pcm).unwrap();
         player.queue_next(wav2.to_str().unwrap());
         player.play();
 
-        let mut saw_48k = false;
-        let mut saw_ended = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !saw_ended {
-            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
-                match ev {
-                    PlaybackEvent::TrackChanged {
-                        session_id, spec, ..
-                    } => {
-                        assert_eq!(session_id, sid);
-                        assert_eq!(spec.sample_rate, 48_000);
-                        saw_48k = true;
-                    }
-                    PlaybackEvent::TrackEnded { session_id } => {
-                        assert_eq!(session_id, sid);
-                        saw_ended = true;
-                    }
-                    PlaybackEvent::Error { message, .. } => panic!("unexpected error: {message}"),
-                    _ => {}
-                }
-            }
-        }
+        let ev = recv();
+        assert!(
+            matches!(&ev, PlaybackEvent::TrackChanged { session_id, url, spec, active, .. }
+                if *session_id == sid && url == wav2.to_str().unwrap()
+                    && spec.sample_rate == 48_000 && active.sample_rate == 48_000),
+            "{ev:?}"
+        );
+        let ev = recv();
+        assert!(
+            matches!(ev, PlaybackEvent::TrackEnded { session_id } if session_id == sid),
+            "{ev:?}"
+        );
         player.close();
-        assert!(saw_48k, "expected TrackChanged at 48 kHz");
-        assert!(saw_ended, "expected TrackEnded");
+        assert!(rx.try_recv().is_err(), "unexpected event after TrackEnded");
+        for (capture, source) in [(&first_pcm, &wav1), (&pcm, &wav2)] {
+            assert!(
+                fs::read(capture).unwrap() == fs::read(source).unwrap()[44..],
+                "render differs from {}",
+                source.display()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
