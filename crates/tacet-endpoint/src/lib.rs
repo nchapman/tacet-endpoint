@@ -376,6 +376,7 @@ impl RunningEndpoint {
     }
 
     /// Gracefully stop HTTP, SSDP, monitor task, audio playback, and Songcast sender.
+    /// In-flight SOAP actions are allowed to finish even if their HTTP connections time out.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         // Drain network & monitor tasks first so no in-flight SOAP call can

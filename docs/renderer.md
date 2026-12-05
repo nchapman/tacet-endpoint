@@ -24,7 +24,7 @@ Both single-dash (`-flag`) and double-dash (`--flag`) forms are supported.
 When `-serve` starts, `tacet-endpoint` prints machine-readable lines to stdout:
 
 - `TACET_OPENHOME_URL=http://<ip>:<port>/description.xml`
-- `TACET_SONGCAST_URL=ohz://...` or `ohu://<ip>:<port>` *(omitted with `-no-sender`)*
+- `TACET_SONGCAST_URL=ohu://<ip>:<port>` *(omitted with `-no-sender`)*
 
 ## OpenHome Media device
 

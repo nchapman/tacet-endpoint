@@ -45,7 +45,7 @@ cargo build --release --bin tacet-endpoint
 
 ```text
 TACET_OPENHOME_URL=http://192.168.1.10:49152/description.xml
-TACET_SONGCAST_URL=ohz://239.255.255.250:51972/...
+TACET_SONGCAST_URL=ohu://192.168.1.10:54321
 ```
 
 To restrict access to specific LAN hosts or subnets, pass `-controller`:

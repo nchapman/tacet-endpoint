@@ -113,6 +113,10 @@ pub async fn serve_http(
 ) {
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
+    // Each connection (and any blocking work it starts) holds a receiver.
+    // Closing the last receiver marks the end of HTTP work, even on cancellation.
+    let (drained, active) = watch::channel(());
+
     loop {
         let permit = tokio::select! {
             res = conn_limit.clone().acquire_owned() => match res {
@@ -147,12 +151,14 @@ pub async fn serve_http(
         let peer_allowed = state.filter.as_ref().is_none_or(|f| f.allows(peer_ip));
         let state = state.clone();
         let mut conn_shutdown = shutdown.clone();
+        let active = active.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| {
+            let svc = service_fn(|req| {
+                let active = &active;
                 let state = state.clone();
-                async move { Ok::<_, Infallible>(handle_request(req, peer_ip, state).await) }
+                async move { Ok::<_, Infallible>(handle_request(req, peer_ip, state, active).await) }
             });
 
             // Never allow keep-alive on unauthorized peers so they cannot hold
@@ -178,12 +184,16 @@ pub async fn serve_http(
             }
         });
     }
+    drop(listener);
+    drop(active);
+    drained.closed().await;
 }
 
 async fn handle_request(
     req: Request<Incoming>,
     peer_ip: IpAddr,
     state: HttpState,
+    active: &watch::Receiver<()>,
 ) -> Response<Full<Bytes>> {
     if let Some(filter) = &state.filter
         && !filter.allows(peer_ip)
@@ -235,7 +245,7 @@ async fn handle_request(
         if !state.oh_registry.has_service(slug) {
             return empty_response(StatusCode::NOT_FOUND, &state.server_header);
         }
-        return handle_oh_soap(req, slug, state).await;
+        return handle_oh_soap(req, slug, state, active).await;
     }
 
     if let Some(slug) = path.strip_prefix("/evt/") {
@@ -310,6 +320,7 @@ async fn handle_oh_soap(
     req: Request<Incoming>,
     slug: &str,
     state: HttpState,
+    active: &watch::Receiver<()>,
 ) -> Response<Full<Bytes>> {
     let (soap_action, body_str) = match read_soap_body(req, &state.server_header).await {
         Ok(v) => v,
@@ -318,7 +329,10 @@ async fn handle_oh_soap(
 
     let registry = state.oh_registry.clone();
     let slug_owned = slug.to_string();
+    let active = active.clone();
     let dispatched = tokio::task::spawn_blocking(move || {
+        // Dropping the request future cannot cancel a started blocking dispatch.
+        let _active = active;
         registry.dispatch_soap(&slug_owned, soap_action.as_deref(), &body_str)
     })
     .await;
@@ -483,4 +497,104 @@ fn empty_close_response(status: StatusCode, server_header: &str) -> Response<Ful
         .header(CONNECTION, "close")
         .body(Full::new(Bytes::new()))
         .expect("valid empty close response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::CoordinatorInit;
+    use openhome_core::{TrackTime, soap::encode_action_request, urn::SERVICE_TIME_1};
+    use openhome_server::TimeService;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    struct BlockingTime {
+        started: tokio::sync::Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl TimeService for BlockingTime {
+        fn time(&self) -> TrackTime {
+            self.started.notify_one();
+            let _ = self.release.lock().unwrap().recv();
+            TrackTime::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_connection_and_dispatch_after_grace_period() {
+        let (coordinator, _channels) = EndpointCoordinator::new(CoordinatorInit {
+            room: "Room".into(),
+            name: "Endpoint".into(),
+            allow_local_files: false,
+            songcast_interface: Ipv4Addr::LOCALHOST,
+            sender: None,
+            sender_metadata: String::new(),
+            engine_config: tacet_audio::EngineConfig {
+                audio_device: "null".into(),
+                ..Default::default()
+            },
+            runtime: tokio::runtime::Handle::current(),
+            quiet: true,
+        })
+        .unwrap();
+        let mut registry = coordinator.build_openhome_registry();
+        let (release, wait) = std::sync::mpsc::channel();
+        let service = Arc::new(BlockingTime {
+            started: Default::default(),
+            release: Mutex::new(wait),
+        });
+        registry.time = Some(service.clone());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let state = HttpState {
+            oh_description_xml: Bytes::new(),
+            oh_registry: registry,
+            coordinator: coordinator.clone(),
+            filter: None,
+            server_header: Arc::new("test".into()),
+        };
+        let mut server = tokio::spawn(serve_http(listener, state, shutdown));
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let body = encode_action_request(SERVICE_TIME_1, "Time", &[]);
+        let headers = format!(
+            "POST /ctl/Time HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\
+             Expect: 100-continue\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let patience = Duration::from_secs(5);
+        let pending = Duration::from_millis(50);
+        let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        timeout(patience, stream.read_exact(&mut interim))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stop.send(true).unwrap();
+        assert!(
+            timeout(pending, &mut server).await.is_err(),
+            "connection still reading SOAP body"
+        );
+        stream.write_all(body.as_bytes()).await.unwrap();
+        timeout(patience, service.started.notified()).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(patience, stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            timeout(pending, &mut server).await.is_err(),
+            "dispatch still running after socket closed"
+        );
+        release.send(()).unwrap();
+        timeout(patience, server).await.unwrap().unwrap();
+        coordinator.shutdown();
+    }
 }

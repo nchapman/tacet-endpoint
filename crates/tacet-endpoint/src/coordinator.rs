@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver as StdReceiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use openhome_core::{
@@ -372,6 +372,9 @@ impl CoordinatorState {
 /// OpenHome and Songcast coordinator owning the single [`Player`].
 pub struct EndpointCoordinator {
     player: Arc<Player>,
+    // Order playback decisions with their player calls. Always acquire before state;
+    // snapshots only take state, and player calls never hold state.
+    playback: Mutex<()>,
     state: Mutex<CoordinatorState>,
     runtime: tokio::runtime::Handle,
     allow_local_files: bool,
@@ -505,6 +508,7 @@ impl EndpointCoordinator {
 
         let coord = Arc::new(Self {
             player,
+            playback: Mutex::new(()),
             state: Mutex::new(initial_state),
             runtime: init.runtime,
             allow_local_files: init.allow_local_files,
@@ -588,10 +592,17 @@ impl EndpointCoordinator {
     }
 
     /// Open the current OpenHome Playlist track on `tacet-audio` and queue the gapless next track.
-    fn start_playlist_current_track(&self, paused: bool) {
+    fn start_playlist_current_track(
+        &self,
+        _playback: &MutexGuard<'_, ()>,
+        ended_session: Option<u64>,
+    ) {
         let sid = self.player.reserve_session_id();
         let (entry, rx_worker) = {
             let mut st = self.state.lock().unwrap();
+            if ended_session.is_some_and(|ended| ended != st.active_session_id) {
+                return;
+            }
             let rx_worker = st.receiver_worker.take();
             let id = st.current_id;
             let entry = if id != 0 {
@@ -604,11 +615,7 @@ impl EndpointCoordinator {
                 st.active_session_id = sid;
                 st.playlist_loaded_id = id;
                 st.playlist_queued_next_id = None;
-                st.transport_state = if paused {
-                    TransportState::Paused
-                } else {
-                    TransportState::Buffering
-                };
+                st.transport_state = TransportState::Buffering;
             } else {
                 st.owner = ActivePlaybackOwner::None;
                 st.active_session_id = 0;
@@ -634,7 +641,7 @@ impl EndpointCoordinator {
             tap.set_track(entry.uri.clone(), entry.metadata.clone());
         }
 
-        match self.player.open_with_id(sid, &entry.uri, paused) {
+        match self.player.open_with_id(sid, &entry.uri, false) {
             Ok(()) => {
                 self.sync_playlist_gapless_next();
             }
@@ -698,6 +705,29 @@ impl EndpointCoordinator {
         self.sync_tap_enabled();
     }
 
+    fn stop_receiver(&self) {
+        // Stopping the receiver must not reset Product.SourceIndex.
+        let (was_receiver, rx_worker) = {
+            let mut st = self.state.lock().unwrap();
+            st.receiver_state = ReceiverState::Stopped;
+            let was_receiver = st.owner == ActivePlaybackOwner::Receiver;
+            if was_receiver {
+                st.owner = ActivePlaybackOwner::None;
+                st.active_session_id = 0;
+            }
+            st.sync_sender_flags();
+            (was_receiver, st.receiver_worker.take())
+        };
+        self.songcast_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(w) = rx_worker {
+            w.stop();
+        }
+        if was_receiver {
+            self.player.stop();
+        }
+        self.notify_openhome(&[SLUG_SENDER]);
+    }
+
     fn start_songcast_stream(&self, uri_str: &str) {
         let prev_worker = {
             let mut st = self.state.lock().unwrap();
@@ -755,6 +785,7 @@ impl EndpointCoordinator {
 
     /// Handle one `tacet-audio` [`PlaybackEvent`] from the background monitor task.
     fn handle_player_event(&self, ev: PlaybackEvent) {
+        let playback = self.playback.lock().unwrap();
         let sid = ev.session_id();
         enum FollowUp {
             None,
@@ -892,9 +923,12 @@ impl EndpointCoordinator {
         }
         match follow {
             FollowUp::None => {}
-            FollowUp::OpenPlaylistCurrent => self.start_playlist_current_track(false),
+            FollowUp::OpenPlaylistCurrent => {
+                self.start_playlist_current_track(&playback, Some(sid))
+            }
             FollowUp::SyncPlaylistNext => self.sync_playlist_gapless_next(),
         }
+        drop(playback);
         if !notify_oh.is_empty() {
             self.notify_openhome(&notify_oh);
         }
@@ -1094,6 +1128,7 @@ impl ProductService for EndpointCoordinator {
     }
 
     fn set_source_index(&self, index: u32) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let (changed, rx_worker, stop_player) = {
             let mut st = self.state.lock().unwrap();
             if (index as usize) >= st.sources.len() {
@@ -1127,6 +1162,7 @@ impl ProductService for EndpointCoordinator {
     }
 
     fn set_standby(&self, standby: bool) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let stop = {
             let mut st = self.state.lock().unwrap();
             st.standby = standby;
@@ -1156,6 +1192,7 @@ impl ProductService for EndpointCoordinator {
 
 impl PlaylistService for EndpointCoordinator {
     fn play(&self) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         enum Action {
             Resume,
             Load,
@@ -1202,7 +1239,7 @@ impl PlaylistService for EndpointCoordinator {
                 self.notify_openhome(&[SLUG_SENDER]);
             }
             Action::Load => {
-                self.start_playlist_current_track(false);
+                self.start_playlist_current_track(&playback, None);
                 self.notify_openhome(&[SLUG_SENDER]);
             }
             Action::Stop => {
@@ -1214,6 +1251,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn pause(&self) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let should_pause = {
             let mut st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1236,6 +1274,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn stop(&self) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         {
             let mut st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1249,6 +1288,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn next(&self) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         let should_load = {
             let mut st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1260,7 +1300,7 @@ impl PlaylistService for EndpointCoordinator {
             was_active && advanced
         };
         if should_load {
-            self.start_playlist_current_track(false);
+            self.start_playlist_current_track(&playback, None);
         } else {
             self.stop_active_playback();
         }
@@ -1269,6 +1309,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn previous(&self) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         enum PrevAct {
             Load,
             Restart,
@@ -1308,7 +1349,7 @@ impl PlaylistService for EndpointCoordinator {
             }
         };
         match act {
-            PrevAct::Load => self.start_playlist_current_track(false),
+            PrevAct::Load => self.start_playlist_current_track(&playback, None),
             PrevAct::Restart => {
                 let _ = self.player.seek(0.0);
                 self.state.lock().unwrap().time.seconds = 0;
@@ -1325,6 +1366,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn set_repeat(&self, value: bool) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         {
             let mut st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1339,6 +1381,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn set_shuffle(&self, value: bool) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         {
             let mut st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1354,6 +1397,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn seek_second_absolute(&self, seconds: u32) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         {
             let st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1372,6 +1416,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn seek_second_relative(&self, delta_seconds: i32) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let target = {
             let st = self.state.lock().unwrap();
             st.require_playlist_active()?;
@@ -1394,6 +1439,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn seek_id(&self, id: u32) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         let rx_worker = {
             let mut st = self.state.lock().unwrap();
             let mut rx_worker = None;
@@ -1414,12 +1460,13 @@ impl PlaylistService for EndpointCoordinator {
         if let Some(w) = rx_worker {
             w.stop();
         }
-        self.start_playlist_current_track(false);
+        self.start_playlist_current_track(&playback, None);
         self.notify_openhome(&[SLUG_SENDER]);
         Ok(())
     }
 
     fn seek_index(&self, index: u32) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         let rx_worker = {
             let mut st = self.state.lock().unwrap();
             let pos = index as usize;
@@ -1439,7 +1486,7 @@ impl PlaylistService for EndpointCoordinator {
         if let Some(w) = rx_worker {
             w.stop();
         }
-        self.start_playlist_current_track(false);
+        self.start_playlist_current_track(&playback, None);
         self.notify_openhome(&[SLUG_SENDER]);
         Ok(())
     }
@@ -1484,6 +1531,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn insert(&self, after_id: u32, uri: String, metadata: String) -> ActionResult<u32> {
+        let _playback = self.playback.lock().unwrap();
         if !self.allow_local_files && !is_http_uri(&uri) {
             return Err(OhFault::invalid_args(
                 "Only http:// and https:// track URIs are allowed",
@@ -1539,6 +1587,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn delete_id(&self, id: u32) -> ActionResult<()> {
+        let playback = self.playback.lock().unwrap();
         enum DelAct {
             None,
             LoadCurrent,
@@ -1602,7 +1651,7 @@ impl PlaylistService for EndpointCoordinator {
 
         match act {
             DelAct::LoadCurrent => {
-                self.start_playlist_current_track(false);
+                self.start_playlist_current_track(&playback, None);
                 self.notify_openhome(&[SLUG_SENDER]);
             }
             DelAct::Stop => {
@@ -1615,6 +1664,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn delete_all(&self) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let stop_needed = {
             let mut st = self.state.lock().unwrap();
             let had_tracks = !st.tracks.is_empty();
@@ -1753,6 +1803,7 @@ impl VolumeService for EndpointCoordinator {
 
 impl ReceiverService for EndpointCoordinator {
     fn play(&self) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         let (uri, rx_worker) = {
             let mut st = self.state.lock().unwrap();
             let mut rx_worker = None;
@@ -1783,30 +1834,13 @@ impl ReceiverService for EndpointCoordinator {
     }
 
     fn stop(&self) -> ActionResult<()> {
-        // Stopping the receiver must not reset Product.SourceIndex.
-        let (was_receiver, rx_worker) = {
-            let mut st = self.state.lock().unwrap();
-            st.receiver_state = ReceiverState::Stopped;
-            let was_receiver = st.owner == ActivePlaybackOwner::Receiver;
-            if was_receiver {
-                st.owner = ActivePlaybackOwner::None;
-                st.active_session_id = 0;
-            }
-            st.sync_sender_flags();
-            (was_receiver, st.receiver_worker.take())
-        };
-        self.songcast_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some(w) = rx_worker {
-            w.stop();
-        }
-        if was_receiver {
-            self.player.stop();
-        }
-        self.notify_openhome(&[SLUG_SENDER]);
+        let _playback = self.playback.lock().unwrap();
+        self.stop_receiver();
         Ok(())
     }
 
     fn set_sender(&self, uri: String, metadata: String) -> ActionResult<()> {
+        let _playback = self.playback.lock().unwrap();
         if uri.len() > MAX_URI_BYTES {
             return Err(OhFault::invalid_args("Uri exceeds maximum allowed length"));
         }
@@ -1829,7 +1863,7 @@ impl ReceiverService for EndpointCoordinator {
         };
         if was_active {
             if uri.is_empty() {
-                ReceiverService::stop(self)?;
+                self.stop_receiver();
             } else {
                 self.start_songcast_stream(&uri);
             }
@@ -1882,8 +1916,7 @@ impl SenderService for EndpointCoordinator {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn product_exposes_only_playlist_and_songcast_sources() {
+    fn coordinator() -> Arc<EndpointCoordinator> {
         let (coordinator, _channels) = EndpointCoordinator::new(CoordinatorInit {
             room: "Room".into(),
             name: "Endpoint".into(),
@@ -1899,6 +1932,43 @@ mod tests {
             quiet: true,
         })
         .unwrap();
+        coordinator
+    }
+
+    #[tokio::test]
+    async fn invalidated_track_end_followup_does_not_open() {
+        for invalidate in ["stop", "standby", "source switch"] {
+            let coord = coordinator();
+            let id = coord
+                .insert(0, "http://localhost/next".into(), String::new())
+                .unwrap();
+            let ended_session = coord.player.reserve_session_id();
+            {
+                // TrackEnded selected the successor, but has not opened it yet.
+                let mut st = coord.state.lock().unwrap();
+                st.select_track_by_id(id);
+                st.owner = ActivePlaybackOwner::Playlist;
+                st.transport_state = TransportState::Playing;
+                st.active_session_id = ended_session;
+            }
+            match invalidate {
+                "stop" => PlaylistService::stop(&*coord).unwrap(),
+                "standby" => coord.set_standby(true).unwrap(),
+                _ => coord.set_source_index(1).unwrap(),
+            }
+            let playback = coord.playback.lock().unwrap();
+            coord.start_playlist_current_track(&playback, Some(ended_session));
+            assert_eq!(
+                coord.state.lock().unwrap().active_session_id,
+                0,
+                "{invalidate}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn product_exposes_only_playlist_and_songcast_sources() {
+        let coordinator = coordinator();
         let sources = coordinator.sources();
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].source_type, SourceType::Playlist);

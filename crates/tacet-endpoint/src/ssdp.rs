@@ -1,6 +1,6 @@
 //! SSDP announcer and `M-SEARCH` responder for the OpenHome `Source:1` device.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use openhome_core::ssdp::{
@@ -10,6 +10,7 @@ use openhome_core::ssdp::{
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 const MAX_AGE_SECS: u32 = 1800;
 
@@ -41,9 +42,7 @@ pub async fn run_ssdp(
     tick.tick().await; // consume immediate tick
 
     let mut buf = [0u8; 4096];
-    let mut last_reply = tokio::time::Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(tokio::time::Instant::now);
+    let mut replies = ReplyLimiter::default();
     loop {
         tokio::select! {
             res = shutdown_rx.changed() => {
@@ -68,23 +67,16 @@ pub async fn run_ssdp(
                                     .eq_ignore_ascii_case("ssdp:discover")
                             })
                         {
-                            let now = tokio::time::Instant::now();
-                            if now.duration_since(last_reply) < Duration::from_millis(20) {
-                                continue;
-                            }
-                            last_reply = now;
-                            for target in &device.targets {
-                                if search_target_matches(&search.st, target) {
-                                    let usn = format_usn(&device.udn, target);
-                                    let resp = encode_search_response(
-                                        &device.location,
-                                        target,
-                                        &usn,
-                                        &server_header,
-                                        MAX_AGE_SECS,
-                                    );
-                                    let _ = sock.send_to(resp.as_bytes(), peer).await;
-                                }
+                            for target in replies.targets(&device.targets, &search.st, peer.ip(), Instant::now()) {
+                                let usn = format_usn(&device.udn, target);
+                                let resp = encode_search_response(
+                                    &device.location,
+                                    target,
+                                    &usn,
+                                    &server_header,
+                                    MAX_AGE_SECS,
+                                );
+                                let _ = sock.send_to(resp.as_bytes(), peer).await;
                             }
                         }
                     }
@@ -100,6 +92,53 @@ pub async fn run_ssdp(
     tokio::time::sleep(Duration::from_millis(100)).await;
     send_byebye_all(&sock, mcast_dst, &host_header, &device).await;
     Ok(())
+}
+
+const REPLY_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct ReplyLimiter {
+    next_slot: Option<Instant>,
+    recent: [Option<(IpAddr, Instant)>; 2],
+}
+
+impl ReplyLimiter {
+    fn targets<'a>(
+        &mut self,
+        targets: &'a [String],
+        st: &'a str,
+        ip: IpAddr,
+        now: Instant,
+    ) -> impl Iterator<Item = &'a String> {
+        let mut matches = targets
+            .iter()
+            .filter(move |target| search_target_matches(st, target))
+            .peekable();
+        let allowed = matches.peek().is_some() && self.admit(ip, now);
+        allowed.then_some(matches).into_iter().flatten()
+    }
+
+    fn admit(&mut self, ip: IpAddr, now: Instant) -> bool {
+        // Allow one interval of borrowing: two controllers can discover together,
+        // but even with rotating source IPs only one slot refills per interval.
+        let slot = self.next_slot.unwrap_or(now).max(now);
+        if slot > now + REPLY_INTERVAL {
+            return false;
+        }
+        // At most two searches fit in any period shorter than REPLY_INTERVAL,
+        // so only the two most recently admitted IPs can still be cooling down.
+        if self
+            .recent
+            .iter()
+            .flatten()
+            .any(|&(peer, last)| peer == ip && now.duration_since(last) < REPLY_INTERVAL)
+        {
+            return false;
+        }
+        self.next_slot = Some(slot + REPLY_INTERVAL);
+        self.recent = [Some((ip, now)), self.recent[0]];
+        true
+    }
 }
 
 async fn send_alive_all(
@@ -160,4 +199,43 @@ fn build_multicast_socket(advertise_ip: Ipv4Addr) -> Result<std::net::UdpSocket,
     sock.set_nonblocking(true)
         .map_err(|e| format!("SSDP nonblocking: {e}"))?;
     Ok(sock.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "upnp:rootdevice";
+
+    fn count(limiter: &mut ReplyLimiter, st: &str, peer: u8, now: Instant) -> usize {
+        let targets = [ROOT.to_owned(), "uuid:device".to_owned()];
+        limiter
+            .targets(&targets, st, Ipv4Addr::new(192, 0, 2, peer).into(), now)
+            .count()
+    }
+
+    #[test]
+    fn unmatched_search_does_not_consume_quota() {
+        let mut limiter = ReplyLimiter::default();
+        let now = Instant::now();
+        assert_eq!(count(&mut limiter, "uuid:other", 1, now), 0);
+        assert_eq!(count(&mut limiter, ROOT, 1, now), 1);
+    }
+
+    #[test]
+    fn distinct_peers_can_discover_together_but_burst_and_refill_are_bounded() {
+        let mut limiter = ReplyLimiter::default();
+        let now = Instant::now();
+        assert_eq!(count(&mut limiter, ROOT, 1, now), 1);
+        assert_eq!(count(&mut limiter, "ssdp:all", 1, now), 0);
+        assert_eq!(count(&mut limiter, "ssdp:all", 2, now), 2);
+        for peer in 3..=255 {
+            assert_eq!(
+                count(&mut limiter, ROOT, peer, now + Duration::from_millis(19)),
+                0
+            );
+        }
+        assert_eq!(count(&mut limiter, ROOT, 1, now + REPLY_INTERVAL), 1);
+        assert_eq!(count(&mut limiter, ROOT, 2, now + REPLY_INTERVAL), 0);
+    }
 }
