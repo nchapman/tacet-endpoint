@@ -235,6 +235,8 @@ struct TimingState {
 
 struct PendingTransition {
     boundary_frame: u64,
+    previous_url: String,
+    previous_spec: PcmSpec,
     url: String,
     info: TrackInfo,
     active: ActiveOutput,
@@ -923,7 +925,7 @@ fn run_worker(
         &event_tx,
         PlaybackEvent::Ready {
             session_id,
-            url: initial_url,
+            url: initial_url.clone(),
             spec: cur_spec,
             duration_secs: decoder.info().duration_secs,
             codec: decoder.info().codec.clone(),
@@ -932,12 +934,17 @@ fn run_worker(
         },
     );
 
+    let mut decoder_url = initial_url;
+    // Already committed successors must survive a seek, ahead of queue_next.
+    let mut replay = VecDeque::new();
+    let mut reconfigure: Option<(String, AudioDecoder)> = None;
+    let mut at_eof = false;
     let mut queued_next: Option<String> = None;
     let mut frames_pushed: u64 = 0;
     let mut pending_samples: Vec<i32> = Vec::new();
     let mut pending_offset: usize = 0;
 
-    'outer: loop {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -952,6 +959,10 @@ fn run_worker(
             break;
         }
 
+        // Poll commands once more after observing drain completion, including
+        // any seek or successor that arrived during the last sink callback.
+        let drained = at_eof && shared.is_finished();
+
         // Process any queued control commands (Seek / QueueNext).
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -959,10 +970,46 @@ fn run_worker(
                     queued_next = next;
                 }
                 WorkerCmd::Seek(sec) => {
-                    if let Ok(landed) = decoder.seek(sec) {
+                    advance_pending_transitions(
+                        session_id,
+                        shared.frames_played(),
+                        &timing,
+                        &event_tx,
+                    );
+                    let previous_track = timing
+                        .lock()
+                        .unwrap()
+                        .pending_transitions
+                        .front()
+                        .map(|tr| (tr.previous_url.clone(), tr.previous_spec));
+                    // Probe and seek separately: a failed seek must not discard
+                    // buffered audio or disturb the predecoded successor.
+                    let landed = if let Some((url, spec)) = previous_track {
+                        AudioDecoder::open(&url, Arc::clone(&cancel)).and_then(|mut audible| {
+                            if audible.info().spec != spec {
+                                return Err("seek source format changed".into());
+                            }
+                            let landed = audible.seek(sec)?;
+                            decoder = audible;
+                            decoder_url = url;
+                            Ok(landed)
+                        })
+                    } else {
+                        decoder.seek(sec)
+                    };
+                    if let Ok(landed) = landed {
+                        if let Some((url, _)) = reconfigure.take() {
+                            replay.push_front(url);
+                        }
+                        at_eof = false;
+                        shared.draining.store(false, Ordering::Release);
                         pending_samples.clear();
                         pending_offset = 0;
                         wait_for_flush(&shared, &cancel);
+                        if cancel.load(Ordering::Acquire) || shared.is_failed() {
+                            break;
+                        }
+                        shared.finished.store(false, Ordering::Release);
                         if let Some(tap) = &pcm_tap {
                             tap.on_halt();
                         }
@@ -971,14 +1018,146 @@ fn run_worker(
                         let mut t = timing.lock().unwrap();
                         t.base_frame = cur_played;
                         t.base_secs = landed;
-                        t.pending_transitions.clear();
+                        for tr in t.pending_transitions.drain(..).rev() {
+                            replay.push_front(tr.url);
+                        }
                     }
                 }
             }
         }
 
+        if cancel.load(Ordering::Acquire) || shared.is_failed() {
+            continue;
+        }
+
         // Advance any gapless track boundaries that the hardware just crossed.
         advance_pending_transitions(session_id, shared.frames_played(), &timing, &event_tx);
+
+        // EOF is a worker state, not a separate command loop: seeking and
+        // queuing remain available while the output drains, even on a rate change.
+        if at_eof {
+            if reconfigure.is_none()
+                && let Some(next_url) = replay.pop_front().or_else(|| queued_next.take())
+            {
+                let next_dec = match AudioDecoder::open(&next_url, Arc::clone(&cancel)) {
+                    Ok(next) => next,
+                    Err(message) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            emit(
+                                &event_tx,
+                                PlaybackEvent::Error {
+                                    session_id,
+                                    message,
+                                },
+                            );
+                        }
+                        break;
+                    }
+                };
+                let info = next_dec.info().clone();
+                if info.spec.hardware_compatible(cur_spec)
+                    && cur_active.sample_format.bit_depth() >= info.spec.bits_per_sample
+                {
+                    shared.draining.store(false, Ordering::Release);
+                    shared.finished.store(false, Ordering::Release);
+                    timing
+                        .lock()
+                        .unwrap()
+                        .pending_transitions
+                        .push_back(PendingTransition {
+                            boundary_frame: frames_pushed,
+                            previous_url: decoder_url,
+                            previous_spec: decoder.info().spec,
+                            url: next_url.clone(),
+                            info,
+                            active: cur_active.clone(),
+                        });
+                    decoder_url = next_url;
+                    decoder = next_dec;
+                    at_eof = false;
+                    continue;
+                }
+                reconfigure = Some((next_url, next_dec));
+            }
+            shared.draining.store(true, Ordering::Release);
+            if !drained {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if shared.is_failed() || cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            // Publish the old stream's final boundaries before resetting its clock.
+            advance_pending_transitions(session_id, shared.frames_played(), &timing, &event_tx);
+            let Some((next_url, next_dec)) = reconfigure.take() else {
+                emit(&event_tx, PlaybackEvent::TrackEnded { session_id });
+                break;
+            };
+            let next_info = next_dec.info().clone();
+            let _ = stream_slot.lock().unwrap().take();
+            shared.stop.store(false, Ordering::Release);
+            shared.draining.store(false, Ordering::Release);
+            shared.finished.store(false, Ordering::Release);
+            shared.frames_played.store(0, Ordering::Release);
+            frames_pushed = 0;
+
+            cur_spec = next_info.spec;
+            let (new_prod, new_cons) = RingBuffer::<i32>::new(buffer_capacity_samples(cur_spec));
+            producer = new_prod;
+            let new_stream = match sink::open_stream(
+                &target,
+                exclusive,
+                cur_spec,
+                new_cons,
+                Arc::clone(&shared),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        emit(
+                            &event_tx,
+                            PlaybackEvent::Error {
+                                session_id,
+                                message: e,
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+            cur_active = new_stream.active_output().clone();
+            if cancel.load(Ordering::Acquire) {
+                drop(new_stream);
+                return;
+            }
+            *stream_slot.lock().unwrap() = Some(new_stream);
+            let active = cur_active.clone();
+            {
+                let mut t = timing.lock().unwrap();
+                t.sample_rate = cur_spec.sample_rate;
+                t.base_frame = 0;
+                t.base_secs = 0.0;
+                t.duration_secs = next_info.duration_secs.unwrap_or(0.0);
+                t.active = Some(active.clone());
+                t.pending_transitions.clear();
+            }
+            emit(
+                &event_tx,
+                PlaybackEvent::TrackChanged {
+                    session_id,
+                    url: next_url.clone(),
+                    spec: cur_spec,
+                    duration_secs: next_info.duration_secs,
+                    codec: next_info.codec.clone(),
+                    lossless: next_info.lossless,
+                    active,
+                },
+            );
+            decoder_url = next_url;
+            decoder = next_dec;
+            at_eof = false;
+            continue;
+        }
 
         // When a live PCM tap (e.g. Songcast Sender) has active listeners, keep
         // ringbuffer lead modest (~100 ms) so rebroadcast packets stay aligned
@@ -1053,368 +1232,7 @@ fn run_worker(
                     thread::sleep(Duration::from_millis(if tap_active { 4 } else { 5 }));
                 }
             }
-            Ok(None) => {
-                // Current track reached EOF. Check for pending QueueNext or Seek.
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        WorkerCmd::QueueNext(next) => {
-                            queued_next = next;
-                        }
-                        WorkerCmd::Seek(sec) => {
-                            if let Ok(landed) = decoder.seek(sec) {
-                                wait_for_flush(&shared, &cancel);
-                                if let Some(tap) = &pcm_tap {
-                                    tap.on_halt();
-                                }
-                                let cur_played = shared.frames_played();
-                                frames_pushed = cur_played;
-                                let mut t = timing.lock().unwrap();
-                                t.base_frame = cur_played;
-                                t.base_secs = landed;
-                                t.pending_transitions.clear();
-                                continue 'outer;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(next_url) = queued_next.take() {
-                    match AudioDecoder::open(&next_url, Arc::clone(&cancel)) {
-                        Ok(next_dec) => {
-                            let next_info = next_dec.info().clone();
-                            let bit_depth_ok = cur_active.sample_format.bit_depth()
-                                >= next_info.spec.bits_per_sample;
-                            if next_info.spec.hardware_compatible(cur_spec) && bit_depth_ok {
-                                // True sample-accurate gapless transition on the same stream!
-                                let boundary = frames_pushed;
-                                let active = cur_active.clone();
-                                {
-                                    let mut t = timing.lock().unwrap();
-                                    t.pending_transitions.push_back(PendingTransition {
-                                        boundary_frame: boundary,
-                                        url: next_url,
-                                        info: next_info,
-                                        active,
-                                    });
-                                }
-                                decoder = next_dec;
-                                continue 'outer;
-                            }
-
-                            // Sample rate, channel count, or higher bit depth changed: drain
-                            // current track cleanly, then reconfigure hardware for the new format.
-                            shared.draining.store(true, Ordering::Release);
-                            while !shared.is_finished()
-                                && !shared.is_failed()
-                                && !cancel.load(Ordering::Relaxed)
-                            {
-                                advance_pending_transitions(
-                                    session_id,
-                                    shared.frames_played(),
-                                    &timing,
-                                    &event_tx,
-                                );
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            if cancel.load(Ordering::Relaxed) {
-                                break 'outer;
-                            }
-                            if shared.is_failed() {
-                                emit(
-                                    &event_tx,
-                                    PlaybackEvent::Error {
-                                        session_id,
-                                        message: "audio output device failed or disconnected"
-                                            .into(),
-                                    },
-                                );
-                                break 'outer;
-                            }
-
-                            // Release old output stream before opening new rate/format.
-                            let _ = stream_slot.lock().unwrap().take();
-                            shared.stop.store(false, Ordering::Release);
-                            shared.draining.store(false, Ordering::Release);
-                            shared.finished.store(false, Ordering::Release);
-                            shared.failed.store(false, Ordering::Release);
-                            shared.frames_played.store(0, Ordering::Release);
-                            frames_pushed = 0;
-
-                            cur_spec = next_info.spec;
-                            let (new_prod, new_cons) =
-                                RingBuffer::<i32>::new(buffer_capacity_samples(cur_spec));
-                            producer = new_prod;
-                            let new_stream = match sink::open_stream(
-                                &target,
-                                exclusive,
-                                cur_spec,
-                                new_cons,
-                                Arc::clone(&shared),
-                            ) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        emit(
-                                            &event_tx,
-                                            PlaybackEvent::Error {
-                                                session_id,
-                                                message: e,
-                                            },
-                                        );
-                                    }
-                                    return;
-                                }
-                            };
-                            cur_active = new_stream.active_output().clone();
-                            if cancel.load(Ordering::Acquire) {
-                                drop(new_stream);
-                                return;
-                            }
-                            *stream_slot.lock().unwrap() = Some(new_stream);
-                            let active = cur_active.clone();
-                            {
-                                let mut t = timing.lock().unwrap();
-                                t.sample_rate = cur_spec.sample_rate;
-                                t.base_frame = 0;
-                                t.base_secs = 0.0;
-                                t.duration_secs = next_info.duration_secs.unwrap_or(0.0);
-                                t.active = Some(active.clone());
-                                t.pending_transitions.clear();
-                            }
-                            emit(
-                                &event_tx,
-                                PlaybackEvent::TrackChanged {
-                                    session_id,
-                                    url: next_url,
-                                    spec: cur_spec,
-                                    duration_secs: next_info.duration_secs,
-                                    codec: next_info.codec.clone(),
-                                    lossless: next_info.lossless,
-                                    active,
-                                },
-                            );
-                            decoder = next_dec;
-                            continue 'outer;
-                        }
-                        Err(e) => {
-                            if !cancel.load(Ordering::Relaxed) {
-                                emit(
-                                    &event_tx,
-                                    PlaybackEvent::Error {
-                                        session_id,
-                                        message: e,
-                                    },
-                                );
-                            }
-                            break 'outer;
-                        }
-                    }
-                }
-
-                // No next track queued: drain remaining buffered audio cleanly.
-                shared.draining.store(true, Ordering::Release);
-                while !shared.is_finished()
-                    && !shared.is_failed()
-                    && !cancel.load(Ordering::Relaxed)
-                {
-                    advance_pending_transitions(
-                        session_id,
-                        shared.frames_played(),
-                        &timing,
-                        &event_tx,
-                    );
-                    // Allow late queue_next or seek while draining.
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            WorkerCmd::QueueNext(Some(next_url)) => {
-                                if let Ok(next_dec) =
-                                    AudioDecoder::open(&next_url, Arc::clone(&cancel))
-                                    && next_dec.info().spec.hardware_compatible(cur_spec)
-                                    && cur_active.sample_format.bit_depth()
-                                        >= next_dec.info().spec.bits_per_sample
-                                    && !shared.is_finished()
-                                {
-                                    shared.draining.store(false, Ordering::Release);
-                                    let boundary = frames_pushed;
-                                    let active = cur_active.clone();
-                                    let mut t = timing.lock().unwrap();
-                                    t.pending_transitions.push_back(PendingTransition {
-                                        boundary_frame: boundary,
-                                        url: next_url,
-                                        info: next_dec.info().clone(),
-                                        active,
-                                    });
-                                    drop(t);
-                                    decoder = next_dec;
-                                    continue 'outer;
-                                }
-                                // Keep draining; if a cross-rate track was queued late,
-                                // remember it so we reconfigure hardware right after drain.
-                                queued_next = Some(next_url);
-                                shared.draining.store(true, Ordering::Release);
-                            }
-                            WorkerCmd::QueueNext(None) => {
-                                queued_next = None;
-                            }
-                            WorkerCmd::Seek(sec) => {
-                                if let Ok(landed) = decoder.seek(sec) {
-                                    shared.draining.store(false, Ordering::Release);
-                                    shared.finished.store(false, Ordering::Release);
-                                    wait_for_flush(&shared, &cancel);
-                                    if let Some(tap) = &pcm_tap {
-                                        tap.on_halt();
-                                    }
-                                    let cur_played = shared.frames_played();
-                                    frames_pushed = cur_played;
-                                    let mut t = timing.lock().unwrap();
-                                    t.base_frame = cur_played;
-                                    t.base_secs = landed;
-                                    t.pending_transitions.clear();
-                                    continue 'outer;
-                                }
-                            }
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-
-                // Drain any last-instant QueueNext that arrived while the sink
-                // finished draining (e.g. unpaced PCM sink or very short tracks).
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    if let WorkerCmd::QueueNext(next) = cmd {
-                        queued_next = next;
-                    }
-                }
-
-                if !cancel.load(Ordering::Relaxed)
-                    && !shared.is_failed()
-                    && let Some(next_url) = queued_next.take()
-                {
-                    // A successor arrived while draining: if same format and
-                    // stream is still open (just finished draining), continue
-                    // gaplessly on the same stream; otherwise reconfigure hardware.
-                    match AudioDecoder::open(&next_url, Arc::clone(&cancel)) {
-                        Ok(next_dec) => {
-                            let next_info = next_dec.info().clone();
-                            let bit_depth_ok = cur_active.sample_format.bit_depth()
-                                >= next_info.spec.bits_per_sample;
-                            if next_info.spec.hardware_compatible(cur_spec) && bit_depth_ok {
-                                shared.draining.store(false, Ordering::Release);
-                                shared.finished.store(false, Ordering::Release);
-                                let boundary = frames_pushed;
-                                let active = cur_active.clone();
-                                {
-                                    let mut t = timing.lock().unwrap();
-                                    t.pending_transitions.push_back(PendingTransition {
-                                        boundary_frame: boundary,
-                                        url: next_url,
-                                        info: next_info,
-                                        active,
-                                    });
-                                }
-                                decoder = next_dec;
-                                continue 'outer;
-                            }
-                            let _ = stream_slot.lock().unwrap().take();
-                            shared.stop.store(false, Ordering::Release);
-                            shared.draining.store(false, Ordering::Release);
-                            shared.finished.store(false, Ordering::Release);
-                            shared.failed.store(false, Ordering::Release);
-                            shared.frames_played.store(0, Ordering::Release);
-                            frames_pushed = 0;
-
-                            cur_spec = next_info.spec;
-                            let (new_prod, new_cons) =
-                                RingBuffer::<i32>::new(buffer_capacity_samples(cur_spec));
-                            producer = new_prod;
-                            let new_stream = match sink::open_stream(
-                                &target,
-                                exclusive,
-                                cur_spec,
-                                new_cons,
-                                Arc::clone(&shared),
-                            ) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        emit(
-                                            &event_tx,
-                                            PlaybackEvent::Error {
-                                                session_id,
-                                                message: e,
-                                            },
-                                        );
-                                    }
-                                    return;
-                                }
-                            };
-                            cur_active = new_stream.active_output().clone();
-                            if cancel.load(Ordering::Acquire) {
-                                drop(new_stream);
-                                return;
-                            }
-                            *stream_slot.lock().unwrap() = Some(new_stream);
-                            let active = cur_active.clone();
-                            {
-                                let mut t = timing.lock().unwrap();
-                                t.sample_rate = cur_spec.sample_rate;
-                                t.base_frame = 0;
-                                t.base_secs = 0.0;
-                                t.duration_secs = next_info.duration_secs.unwrap_or(0.0);
-                                t.active = Some(active.clone());
-                                t.pending_transitions.clear();
-                            }
-                            emit(
-                                &event_tx,
-                                PlaybackEvent::TrackChanged {
-                                    session_id,
-                                    url: next_url,
-                                    spec: cur_spec,
-                                    duration_secs: next_info.duration_secs,
-                                    codec: next_info.codec.clone(),
-                                    lossless: next_info.lossless,
-                                    active,
-                                },
-                            );
-                            decoder = next_dec;
-                            continue 'outer;
-                        }
-                        Err(e) => {
-                            if !cancel.load(Ordering::Relaxed) {
-                                emit(
-                                    &event_tx,
-                                    PlaybackEvent::Error {
-                                        session_id,
-                                        message: e,
-                                    },
-                                );
-                            }
-                            break 'outer;
-                        }
-                    }
-                }
-
-                if !cancel.load(Ordering::Relaxed) {
-                    if shared.is_failed() {
-                        emit(
-                            &event_tx,
-                            PlaybackEvent::Error {
-                                session_id,
-                                message: "audio output device failed or disconnected".into(),
-                            },
-                        );
-                    } else {
-                        advance_pending_transitions(
-                            session_id,
-                            shared.frames_played(),
-                            &timing,
-                            &event_tx,
-                        );
-                        emit(&event_tx, PlaybackEvent::TrackEnded { session_id });
-                    }
-                }
-                break 'outer;
-            }
+            Ok(None) => at_eof = true,
             Err(e) => {
                 if !cancel.load(Ordering::Relaxed) {
                     emit(
@@ -1425,7 +1243,7 @@ fn run_worker(
                         },
                     );
                 }
-                break 'outer;
+                break;
             }
         }
     }
@@ -1580,6 +1398,153 @@ mod tests {
         // Exact total bytes = (4410 + 4410) frames * 2 channels * 2 bytes/sample = 35280 bytes.
         assert_eq!(meta.len(), (4_410 + 4_410) * 2 * 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not reach expected state"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn check_pending_seek(successor_frames: usize, cannot_reopen: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-pending-seek-{}-{successor_frames}-{cannot_reopen}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let next = dir.join("next.wav");
+        let third = dir.join("third.wav");
+        write_test_wav(&third, 8192, 2048, 700.0);
+        let pcm = dir.join("render.pcm");
+        write_test_wav(&first, 8192, 8192, 300.0);
+        write_test_wav(&next, 8192, successor_frames, 500.0);
+        let (player, events) = Player::new(EngineConfig {
+            audio_device: format!("pcm/{}", pcm.display()),
+            exclusive: false,
+            initial_volume: Some(100),
+        })
+        .unwrap();
+        player.open(first.to_str().unwrap(), true).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PlaybackEvent::Ready { .. }
+        ));
+        player.queue_next(next.to_str().unwrap());
+        let shared = player
+            .inner
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .shared
+            .clone();
+        // The long successor fills the paused ring; the short one reaches EOF.
+        wait_until(|| {
+            !player.timing.lock().unwrap().pending_transitions.is_empty()
+                && shared.is_draining() == (successor_frames == 8192)
+        });
+        let first_wav = fs::read(&first).unwrap();
+        if cannot_reopen {
+            fs::remove_file(&first).unwrap();
+            player.seek(0.5).unwrap();
+            // The second queued boundary acknowledges the worker processed
+            // the failed seek without flushing either buffered track.
+            player.queue_next(third.to_str().unwrap());
+            wait_until(|| player.timing.lock().unwrap().pending_transitions.len() == 2);
+            assert_eq!(shared.flush_req.load(Ordering::Acquire), 0);
+        } else {
+            player.queue_next(third.to_str().unwrap());
+            if successor_frames == 8192 {
+                wait_until(|| {
+                    player.timing.lock().unwrap().pending_transitions.len() == 2
+                        && shared.is_draining()
+                });
+            }
+            player.seek(0.5).unwrap();
+            wait_until(|| player.position().position_secs > 0.0);
+        }
+        let landed = (player.position().position_secs * 8192.0).round() as usize;
+        player.play();
+        for expected in [&next, &third] {
+            let changed = events.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(
+                matches!(&changed, PlaybackEvent::TrackChanged { url, .. } if url == expected.to_str().unwrap()),
+                "{changed:?}"
+            );
+        }
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PlaybackEvent::TrackEnded { .. }
+        ));
+        player.close();
+        let expected = [
+            &first_wav[44 + landed * 4..],
+            &fs::read(next).unwrap()[44..],
+            &fs::read(third).unwrap()[44..],
+        ]
+        .concat();
+        assert!(
+            fs::read(pcm).unwrap() == expected,
+            "expected remaining audible track followed by complete successor"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_seek_before_successor_eof() {
+        check_pending_seek(40000, false);
+    }
+
+    #[test]
+    fn pending_seek_during_successor_drain() {
+        check_pending_seek(8192, false);
+    }
+
+    #[test]
+    fn pending_seek_unavailable_audible_source_keeps_buffer_and_queue() {
+        check_pending_seek(8192, true);
+    }
+
+    #[test]
+    fn sink_failure_while_draining_reports_error_not_track_end() {
+        let dir = std::env::temp_dir().join(format!("tacet-drain-error-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("track.wav");
+        write_test_wav(&wav, 8192, 1024, 440.0);
+        let (player, events) = Player::new(EngineConfig {
+            audio_device: "null".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sid = player.open(wav.to_str().unwrap(), true).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PlaybackEvent::Ready { .. }
+        ));
+        let shared = player
+            .inner
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .shared
+            .clone();
+        wait_until(|| shared.is_draining());
+        shared.failed.store(true, Ordering::Release);
+        assert!(
+            matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), PlaybackEvent::Error { session_id, .. } if session_id == sid)
+        );
+        player.close();
+        assert!(events.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

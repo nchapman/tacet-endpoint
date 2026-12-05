@@ -237,6 +237,14 @@ fn receiver_loop(
     cancel: Arc<AtomicBool>,
     ev_tx: tokio_mpsc::UnboundedSender<SongcastEvent>,
 ) {
+    let report_error = |message| {
+        if !cancel.load(Ordering::Acquire) {
+            let _ = ev_tx.send(SongcastEvent::Error {
+                generation,
+                message,
+            });
+        }
+    };
     let cfg = ReceiverConfig {
         interface,
         ..ReceiverConfig::default()
@@ -244,12 +252,7 @@ fn receiver_loop(
     let mut receiver = match runtime.block_on(SongcastReceiver::connect(&uri, cfg)) {
         Ok(r) => r,
         Err(err) => {
-            if !cancel.load(Ordering::Acquire) {
-                let _ = ev_tx.send(SongcastEvent::Error {
-                    generation,
-                    message: err.to_string(),
-                });
-            }
+            report_error(err.to_string());
             return;
         }
     };
@@ -272,6 +275,11 @@ fn receiver_loop(
     let mut last_reported_sec: u32 = u32::MAX;
 
     while !cancel.load(Ordering::Acquire) {
+        // An idle receiver or a full ring can go indefinitely without another write.
+        if stream.as_ref().is_some_and(PcmStreamHandle::is_failed) {
+            report_error("audio output device failed or disconnected".into());
+            break;
+        }
         let ev = match receiver.try_recv() {
             Ok(ev) => Some(ev),
             Err(tokio_mpsc::error::TryRecvError::Empty) => {
@@ -340,12 +348,7 @@ fn receiver_loop(
                             last_spec = Some(spec);
                         }
                         Err(err) => {
-                            if !cancel.load(Ordering::Acquire) {
-                                let _ = ev_tx.send(SongcastEvent::Error {
-                                    generation,
-                                    message: err,
-                                });
-                            }
+                            report_error(err);
                             break;
                         }
                     }
@@ -405,7 +408,8 @@ fn receiver_loop(
                     {
                         let lead_frames = ((lead.as_micros() * u128::from(spec.sample_rate))
                             / 1_000_000) as usize;
-                        if s.write_silence_frames(lead_frames).is_err() {
+                        if let Err(err) = s.write_silence_frames(lead_frames) {
+                            report_error(err);
                             break;
                         }
                     }
@@ -456,12 +460,7 @@ fn receiver_loop(
                     };
 
                     if let Err(err) = s.write_q31(out_samples) {
-                        if !cancel.load(Ordering::Acquire) {
-                            let _ = ev_tx.send(SongcastEvent::Error {
-                                generation,
-                                message: err,
-                            });
-                        }
+                        report_error(err);
                         break;
                     }
                 }

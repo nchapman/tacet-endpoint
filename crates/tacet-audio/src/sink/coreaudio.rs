@@ -17,7 +17,8 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::slice;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,11 +34,11 @@ use coreaudio_sys::{
     AudioObjectSetPropertyData, AudioOutputUnitStart, AudioOutputUnitStop,
     AudioStreamBasicDescription, AudioStreamID, AudioStreamRangedDescription, AudioTimeStamp,
     AudioUnitInitialize, AudioUnitRenderActionFlags, AudioUnitSetProperty, AudioUnitUninitialize,
-    OSStatus, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyHogMode, kAudioDevicePropertyMute,
-    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
-    kAudioDevicePropertyVolumeScalar, kAudioFormatFlagIsAlignedHigh, kAudioFormatFlagIsBigEndian,
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
-    kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM,
+    OSStatus, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
+    kAudioDevicePropertyHogMode, kAudioDevicePropertyMute, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeScalar, kAudioFormatFlagIsAlignedHigh,
+    kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
+    kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
@@ -362,6 +363,131 @@ pub(crate) fn select_best_physical_format(
     best.map(|(_, asbd, fmt, ni)| (asbd, fmt, ni))
 }
 
+// Poll on a control thread: an unplugged device may never invoke its IOProc
+// again. Query the resolved object, not the (possibly new) default device.
+fn device_is_alive(dev: AudioDeviceID) -> Option<bool> {
+    let addr = prop_addr(
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    );
+    let mut alive = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(dev, &addr, 0, null(), &mut size, (&raw mut alive).cast())
+    };
+    (status == 0 && size == size_of::<u32>() as u32).then_some(alive != 0)
+}
+
+struct DeviceWatch {
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl DeviceWatch {
+    fn start(
+        shared: Arc<StreamShared>,
+        interval: Duration,
+        mut alive: impl FnMut() -> Option<bool> + Send + 'static,
+    ) -> Result<Self, String> {
+        let (stop, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("coreaudio-device-watch".into())
+            .spawn(move || {
+                let mut read_errors = 0;
+                loop {
+                    let failed = match alive() {
+                        Some(true) => {
+                            read_errors = 0;
+                            false
+                        }
+                        Some(false) => true,
+                        // HAL can briefly reject a read during reconfiguration,
+                        // but a removed object can also become unreadable.
+                        None => {
+                            read_errors += 1;
+                            read_errors >= 3
+                        }
+                    };
+                    if failed {
+                        shared.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    if rx.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot monitor CoreAudio device: {e}"))?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct WatchedOutput {
+    // Fields drop in declaration order. Join before tearing down the device
+    // or letting the engine reuse StreamShared for a different stream.
+    _watch: DeviceWatch,
+    output: Box<dyn OutputStream>,
+}
+
+impl OutputStream for WatchedOutput {
+    fn active_output(&self) -> &ActiveOutput {
+        self.output.active_output()
+    }
+}
+
+// HAL can reject callback removal after unplug. Keep only an inert, one-word
+// refcon in that case, not the consumer, ring buffer, scratch or stream state.
+struct RenderContext<T>(AtomicPtr<T>);
+
+impl<T: Send> RenderContext<T> {
+    fn new(value: T) -> *mut Self {
+        let value = Box::into_raw(Box::new(value));
+        Box::into_raw(Box::new(Self(AtomicPtr::new(value))))
+    }
+
+    fn with<R>(&self, render: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let value = self.0.swap(null_mut(), Ordering::Acquire);
+        if value.is_null() {
+            return None;
+        }
+        // The swap transferred sole access to this callback.
+        let result = render(unsafe { &mut *value });
+        self.0.store(value, Ordering::Release);
+        Some(result)
+    }
+
+    // Called exactly once by the owner. Success means CoreAudio no longer
+    // holds the refcon. On failure a late callback can still inspect the slot.
+    unsafe fn release(ctx: *mut Self, unregister_status: OSStatus) {
+        let slot = unsafe { &*ctx };
+        loop {
+            let value = slot.0.swap(null_mut(), Ordering::Acquire);
+            if !value.is_null() {
+                unsafe { drop(Box::from_raw(value)) };
+                break;
+            }
+            // Only teardown waits, never the render thread.
+            thread::yield_now();
+        }
+        if unregister_status == 0 {
+            unsafe { drop(Box::from_raw(ctx)) };
+        }
+    }
+}
+
 /// Open a macOS CoreAudio stream (exclusive HAL hog mode or shared AUHAL).
 pub fn open_stream(
     uid: Option<&str>,
@@ -371,13 +497,21 @@ pub fn open_stream(
     shared: Arc<StreamShared>,
 ) -> Result<Box<dyn OutputStream>, String> {
     let (dev_id, dev_uid, dev_name) = resolve_device(uid)?;
-    if exclusive {
+    let state = Arc::clone(&shared);
+    let output = if exclusive {
         CoreAudioHalStream::open(dev_id, dev_uid, dev_name, spec, consumer, shared)
             .map(|s| Box::new(s) as Box<dyn OutputStream>)
     } else {
         CoreAudioAuhalStream::open(dev_id, dev_uid, dev_name, spec, consumer, shared)
             .map(|s| Box::new(s) as Box<dyn OutputStream>)
-    }
+    }?;
+    let watch = DeviceWatch::start(state, Duration::from_millis(250), move || {
+        device_is_alive(dev_id)
+    })?;
+    Ok(Box::new(WatchedOutput {
+        _watch: watch,
+        output,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -407,8 +541,12 @@ unsafe extern "C" fn hal_io_proc(
     if out_output_data.is_null() || in_client_data.is_null() {
         return 0;
     }
-    let ctx = unsafe { &mut *(in_client_data as *mut HalIoContext) };
-    let abl = unsafe { &mut *out_output_data };
+    let slot = unsafe { &*in_client_data.cast::<RenderContext<HalIoContext>>() };
+    slot.with(|ctx| render_hal(ctx, unsafe { &mut *out_output_data }))
+        .unwrap_or(coreaudio_sys::kAudioHardwareUnspecifiedError as OSStatus)
+}
+
+fn render_hal(ctx: &mut HalIoContext, abl: &mut AudioBufferList) -> OSStatus {
     let num_buffers = abl.mNumberBuffers as usize;
     if num_buffers == 0 {
         return 0;
@@ -558,7 +696,7 @@ struct CoreAudioHalStream {
     original_phys: Option<AudioStreamBasicDescription>,
     hog_acquired: bool,
     io_proc_id: AudioDeviceIOProcID,
-    ctx: *mut HalIoContext,
+    ctx: *mut RenderContext<HalIoContext>,
     shared: Arc<StreamShared>,
     active: ActiveOutput,
 }
@@ -809,7 +947,7 @@ impl CoreAudioHalStream {
 
         let dst_channels = chosen_asbd.mChannelsPerFrame.max(1) as usize;
         // Pre-allocate scratch for up to 16,384 frames so IOProc never allocates.
-        let ctx = Box::into_raw(Box::new(HalIoContext {
+        let ctx = RenderContext::new(HalIoContext {
             consumer,
             shared: Arc::clone(&shared),
             format: chosen_fmt,
@@ -818,7 +956,7 @@ impl CoreAudioHalStream {
             non_interleaved,
             drain_silence_callbacks: 0,
             scratch: vec![0i32; 16_384 * dst_channels],
-        }));
+        });
 
         let mut io_proc_id: AudioDeviceIOProcID = None;
         let create_status = unsafe {
@@ -830,7 +968,7 @@ impl CoreAudioHalStream {
             )
         };
         if create_status != 0 {
-            unsafe { drop(Box::from_raw(ctx)) };
+            unsafe { RenderContext::release(ctx, 0) };
             cleanup_hal(stream_id, original_phys);
             return Err(format!(
                 "AudioDeviceCreateIOProcID failed on {dev_name:?} (OSStatus {create_status})"
@@ -840,8 +978,8 @@ impl CoreAudioHalStream {
         let start_status = unsafe { AudioDeviceStart(dev_id, io_proc_id) };
         if start_status != 0 {
             unsafe {
-                let _ = AudioDeviceDestroyIOProcID(dev_id, io_proc_id);
-                drop(Box::from_raw(ctx));
+                let status = AudioDeviceDestroyIOProcID(dev_id, io_proc_id);
+                RenderContext::release(ctx, status);
             }
             cleanup_hal(stream_id, original_phys);
             return Err(format!(
@@ -883,7 +1021,8 @@ impl Drop for CoreAudioHalStream {
         self.shared.stop.store(true, Ordering::Release);
         unsafe {
             let _ = AudioDeviceStop(self.dev_id, self.io_proc_id);
-            let _ = AudioDeviceDestroyIOProcID(self.dev_id, self.io_proc_id);
+            let status = AudioDeviceDestroyIOProcID(self.dev_id, self.io_proc_id);
+            RenderContext::release(self.ctx, status);
             if let (Some(sid), Some(orig)) = (self.stream_id, self.original_phys) {
                 let phys_addr = prop_addr(
                     kAudioStreamPropertyPhysicalFormat,
@@ -915,7 +1054,6 @@ impl Drop for CoreAudioHalStream {
                     (&mut free_pid as *mut i32).cast::<c_void>(),
                 );
             }
-            drop(Box::from_raw(self.ctx));
         }
     }
 }
@@ -943,8 +1081,16 @@ unsafe extern "C" fn auhal_render_cb(
     if in_ref_con.is_null() || io_data.is_null() {
         return 0;
     }
-    let ctx = unsafe { &mut *(in_ref_con as *mut AuhalContext) };
-    let abl = unsafe { &mut *io_data };
+    let slot = unsafe { &*in_ref_con.cast::<RenderContext<AuhalContext>>() };
+    slot.with(|ctx| render_auhal(ctx, unsafe { &mut *io_data }, in_number_frames))
+        .unwrap_or(coreaudio_sys::kAudioHardwareUnspecifiedError as OSStatus)
+}
+
+fn render_auhal(
+    ctx: &mut AuhalContext,
+    abl: &mut AudioBufferList,
+    in_number_frames: u32,
+) -> OSStatus {
     if abl.mNumberBuffers == 0 {
         return 0;
     }
@@ -1008,7 +1154,7 @@ unsafe extern "C" fn auhal_render_cb(
 
 struct CoreAudioAuhalStream {
     unit: AudioComponentInstance,
-    ctx: *mut AuhalContext,
+    ctx: *mut RenderContext<AuhalContext>,
     shared: Arc<StreamShared>,
     active: ActiveOutput,
 }
@@ -1088,13 +1234,13 @@ impl CoreAudioAuhalStream {
             return Err(format!("AUHAL StreamFormat failed (OSStatus {st})"));
         }
 
-        let ctx = Box::into_raw(Box::new(AuhalContext {
+        let ctx = RenderContext::new(AuhalContext {
             consumer,
             shared: Arc::clone(&shared),
             channels: ch as usize,
             drain_silence_callbacks: 0,
             scratch: vec![0i32; 16_384 * ch as usize],
-        }));
+        });
 
         let cb = AURenderCallbackStruct {
             inputProc: Some(auhal_render_cb),
@@ -1112,8 +1258,8 @@ impl CoreAudioAuhalStream {
         };
         if st != 0 {
             unsafe {
-                AudioComponentInstanceDispose(unit);
-                drop(Box::from_raw(ctx));
+                let status = AudioComponentInstanceDispose(unit);
+                RenderContext::release(ctx, status);
             }
             return Err(format!("AUHAL SetRenderCallback failed (OSStatus {st})"));
         }
@@ -1121,8 +1267,8 @@ impl CoreAudioAuhalStream {
         let st = unsafe { AudioUnitInitialize(unit) };
         if st != 0 {
             unsafe {
-                AudioComponentInstanceDispose(unit);
-                drop(Box::from_raw(ctx));
+                let status = AudioComponentInstanceDispose(unit);
+                RenderContext::release(ctx, status);
             }
             return Err(format!("AudioUnitInitialize failed (OSStatus {st})"));
         }
@@ -1131,8 +1277,8 @@ impl CoreAudioAuhalStream {
         if st != 0 {
             unsafe {
                 AudioUnitUninitialize(unit);
-                AudioComponentInstanceDispose(unit);
-                drop(Box::from_raw(ctx));
+                let status = AudioComponentInstanceDispose(unit);
+                RenderContext::release(ctx, status);
             }
             return Err(format!("AudioOutputUnitStart failed (OSStatus {st})"));
         }
@@ -1168,8 +1314,8 @@ impl Drop for CoreAudioAuhalStream {
         unsafe {
             let _ = AudioOutputUnitStop(self.unit);
             let _ = AudioUnitUninitialize(self.unit);
-            let _ = AudioComponentInstanceDispose(self.unit);
-            drop(Box::from_raw(self.ctx));
+            let status = AudioComponentInstanceDispose(self.unit);
+            RenderContext::release(self.ctx, status);
         }
     }
 }
@@ -1418,6 +1564,107 @@ impl HardwareVolume for CoreAudioVolume {
 mod tests {
     use super::*;
     use coreaudio_sys::AudioValueRange;
+
+    #[test]
+    fn unplug_without_render_callbacks_fails_paused_stream() {
+        let shared = Arc::new(StreamShared::new(true, 0));
+        let (queried, queries) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let watch = DeviceWatch::start(Arc::clone(&shared), Duration::from_millis(1), move || {
+            queried.send(()).unwrap();
+            answers.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .unwrap();
+        queries.recv_timeout(Duration::from_secs(2)).unwrap();
+        answer.send(Some(true)).unwrap();
+        queries.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!shared.is_failed());
+        answer.send(Some(false)).unwrap();
+        drop(watch);
+        assert!(shared.is_failed());
+        assert!(!shared.is_finished());
+        assert!(!shared.is_stopped());
+    }
+
+    fn watch_failed_after(readings: &'static [Option<bool>]) -> bool {
+        let shared = Arc::new(StreamShared::new(false, 0));
+        let mut polls = readings.iter().copied();
+        let (queried, queries) = mpsc::channel();
+        let watch = DeviceWatch::start(Arc::clone(&shared), Duration::from_millis(1), move || {
+            if let Some(reading) = polls.next() {
+                queried.send(()).unwrap();
+                reading
+            } else {
+                Some(true)
+            }
+        })
+        .unwrap();
+        for _ in readings {
+            queries.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        drop(watch);
+        shared.is_failed()
+    }
+
+    #[test]
+    fn recovered_liveness_reads_reset_error_count() {
+        assert!(!watch_failed_after(&[None, None, Some(true), None, None]));
+    }
+
+    #[test]
+    fn persistent_liveness_read_errors_fail_stream() {
+        assert!(watch_failed_after(&[None, None, None]));
+    }
+
+    #[test]
+    fn closing_watch_on_live_device_is_not_failure() {
+        let shared = Arc::new(StreamShared::new(false, 0));
+        let (queried, queries) = mpsc::channel();
+        let watch = DeviceWatch::start(Arc::clone(&shared), Duration::from_secs(60), move || {
+            queried.send(()).unwrap();
+            Some(true)
+        })
+        .unwrap();
+        queries.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(watch);
+        assert!(!shared.is_failed());
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn failed_unregister_retires_render_context_before_late_callback() {
+        let state = Arc::new(0);
+        let ctx = RenderContext::new(Arc::clone(&state));
+        assert_eq!(unsafe { &*ctx }.with(|s| **s), Some(0));
+        unsafe { RenderContext::release(ctx, -1) };
+        assert_eq!(Arc::strong_count(&state), 1);
+        assert_eq!(unsafe { &*ctx }.with(|s| **s), None);
+        // Our simulated host can guarantee no further calls now.
+        unsafe { drop(Box::from_raw(ctx)) };
+    }
+
+    #[test]
+    fn render_context_has_one_owner_while_callback_is_in_flight() {
+        let ctx = RenderContext::new(0);
+        let slot = unsafe { &*ctx };
+        let (entered, entry) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        thread::scope(|scope| {
+            let callback = scope.spawn(move || {
+                slot.with(|value| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    *value += 1;
+                })
+            });
+            entry.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(slot.with(|_| ()).is_none());
+            resume.send(()).unwrap();
+            assert_eq!(callback.join().unwrap(), Some(()));
+        });
+        assert_eq!(slot.with(|value| *value), Some(1));
+        unsafe { RenderContext::release(ctx, 0) };
+    }
 
     fn dragonfly_ranged(rate: f64) -> AudioStreamRangedDescription {
         // Exact descriptor reported by AudioQuest DragonFly Black v1.5 in Issue #1:
