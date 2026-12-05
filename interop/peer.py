@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 
-from controlpoint import AV, ControlPoint, OriginRequester
+from controlpoint import ControlPoint, OriginRequester
 
 
 class PeerTest(unittest.IsolatedAsyncioTestCase):
@@ -18,7 +18,7 @@ class PeerTest(unittest.IsolatedAsyncioTestCase):
     extra_args = ()
 
     async def asyncSetUp(self):
-        binary = os.environ.get('TACET_ENDPOINT_BIN') or os.environ.get('DMR_TEST_BIN')
+        binary = os.environ.get('TACET_ENDPOINT_BIN')
         if not binary:
             self.fail('use scripts/check.sh or set TACET_ENDPOINT_BIN to a built endpoint')
         env = os.environ.copy()
@@ -28,19 +28,17 @@ class PeerTest(unittest.IsolatedAsyncioTestCase):
             stdout=asyncio.subprocess.PIPE, env=env)
         self.addAsyncCleanup(self.stop_process, proc)
         self.openhome_location = None
-        self.upnp_location = None
         self.songcast_uri = None
-        expect_upnp = '-no-upnp' not in self.extra_args and '--no-upnp' not in self.extra_args
         async with asyncio.timeout(8):
             while line := await proc.stdout.readline():
                 text = line.decode().strip()
                 if text.startswith('TACET_OPENHOME_URL='):
                     self.openhome_location = text.split('=', 1)[1]
                 elif text.startswith('TACET_UPNP_URL='):
-                    self.upnp_location = text.split('=', 1)[1]
+                    self.fail('unexpected legacy renderer startup URL')
                 elif text.startswith('TACET_SONGCAST_URL='):
                     self.songcast_uri = text.split('=', 1)[1]
-                if self.openhome_location and (not expect_upnp or self.upnp_location):
+                if self.openhome_location and self.songcast_uri:
                     break
             else:
                 self.fail('endpoint exited without printing startup URLs')
@@ -49,12 +47,6 @@ class PeerTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(session.close)
         self.oh = await ControlPoint.connect(
             self.openhome_location, OriginRequester(self.openhome_location, session))
-        if self.upnp_location:
-            self.assertEqual(urlsplit(self.upnp_location).hostname, '127.0.0.1')
-            self.cp = await ControlPoint.connect(
-                self.upnp_location, OriginRequester(self.upnp_location, session))
-        else:
-            self.cp = None
 
     @staticmethod
     async def stop_process(proc):
@@ -94,11 +86,3 @@ class PeerTest(unittest.IsolatedAsyncioTestCase):
         await server.start_server()
         self.addAsyncCleanup(server.close)
         return str(server.make_url('/track.wav'))
-
-    async def av(self, action, **args):
-        return await self.cp.call(AV, action, InstanceID=0, **args)
-
-    async def playing(self):
-        async with asyncio.timeout(5):
-            while (await self.av('GetTransportInfo'))['CurrentTransportState'] != 'PLAYING':
-                await asyncio.sleep(0.03)

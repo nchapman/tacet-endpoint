@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the full local verification suite: Rust clippy + tests and Python
-# OpenHome + UPnP AV black-box interop suite.
+# OpenHome black-box interop suite.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"

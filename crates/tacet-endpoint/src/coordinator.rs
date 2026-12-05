@@ -1,7 +1,4 @@
-//! Unified [`EndpointCoordinator`] bridging OpenHome Media (`Product`, `Playlist`,
-//! `Info`, `Time`, `Volume`, `Receiver`, `Sender`) and minimal UPnP AV / DLNA
-//! (`AVTransport`, `RenderingControl`, `ConnectionManager`) onto a single
-//! `tacet-audio` [`Player`] with clean source arbitration and shared volume.
+//! Unified [`EndpointCoordinator`] bridging OpenHome Media and Songcast onto a single `tacet-audio` [`Player`].
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -25,15 +22,30 @@ use openhome_server::{
 };
 use openhome_songcast::{SongcastSender, SongcastUri};
 use tacet_audio::{EngineConfig, PcmTap, PlaybackEvent, Player};
-use tokio::sync::{Notify, mpsc as tokio_mpsc, watch};
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 use crate::songcast::{SongcastEvent, SongcastReceiverWorker, SongcastTap};
-use crate::upnp::events::{
-    EventState as UpnpEventState, SubRegistry, format_timestamp, parse_timestamp,
-};
-use crate::upnp::schema::{AV, CM, Fault as UpnpFault, RC, sink_protocols};
 
 const DEFAULT_RECEIVER_PROTOCOL_INFO: &str = "ohz:*:*:*,ohm:*:*:*,ohu:*:*:*";
+/// HTTP audio formats supported by the Playlist decoder.
+const PLAYLIST_PROTOCOL_INFO: &str = concat!(
+    "http-get:*:audio/flac:*,",
+    "http-get:*:audio/x-flac:*,",
+    "http-get:*:audio/wav:*,",
+    "http-get:*:audio/x-wav:*,",
+    "http-get:*:audio/aiff:*,",
+    "http-get:*:audio/x-aiff:*,",
+    "http-get:*:audio/mpeg:*,",
+    "http-get:*:audio/aac:*,",
+    "http-get:*:audio/mp4:*,",
+    "http-get:*:audio/x-m4a:*,",
+    "http-get:*:audio/alac:*,",
+    "http-get:*:audio/ogg:*,",
+    "http-get:*:audio/opus:*,",
+    "http-get:*:application/ogg:*,",
+    "http-get:*:audio/webm:*,",
+    "http-get:*:audio/x-matroska:*",
+);
 const MAX_URI_BYTES: usize = 8 * 1024;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_PLAYLIST_TOTAL_BYTES: usize = 64 * 1024 * 1024;
@@ -43,7 +55,6 @@ const TRACKS_MAX: u32 = 16_384;
 pub struct CoordinatorInit {
     pub room: String,
     pub name: String,
-    pub enable_upnp: bool,
     pub allow_local_files: bool,
     pub songcast_interface: Ipv4Addr,
     pub sender: Option<Arc<SongcastSender>>,
@@ -58,7 +69,6 @@ enum ActivePlaybackOwner {
     None,
     Playlist,
     Receiver,
-    UpnpAv,
 }
 
 struct CoordinatorState {
@@ -87,7 +97,6 @@ struct CoordinatorState {
     shuffle: bool,
     shuffle_order: Vec<u32>,
     shuffle_seed: u64,
-    playlist_protocol_info: String,
 
     // OpenHome Info & Time
     counters: InfoCounters,
@@ -97,7 +106,7 @@ struct CoordinatorState {
     metatext: String,
     time: TrackTime,
 
-    // Shared Volume (OpenHome Volume:1 + UPnP RenderingControl:1)
+    // OpenHome Volume
     volume_chars: VolumeCharacteristics,
     volume_state: VolumeState,
 
@@ -114,16 +123,6 @@ struct CoordinatorState {
     sender_audio: bool,
     sender_status: SenderStatus,
     sender_attributes: String,
-
-    // Minimal UPnP AV / DLNA MediaRenderer:1
-    upnp_state: &'static str,
-    upnp_status: &'static str,
-    upnp_uri: String,
-    upnp_meta: String,
-    upnp_next_uri: String,
-    upnp_next_meta: String,
-    upnp_duration_secs: f64,
-    upnp_pos_secs: f64,
 }
 
 impl CoordinatorState {
@@ -357,15 +356,6 @@ impl CoordinatorState {
                 stop_player = true;
             }
         }
-        if self.is_source_type_active(&SourceType::UpnpAv) {
-            if self.upnp_state != "NO_MEDIA_PRESENT" {
-                self.upnp_state = "STOPPED";
-            }
-            self.upnp_pos_secs = 0.0;
-            if self.owner == ActivePlaybackOwner::UpnpAv {
-                stop_player = true;
-            }
-        }
         let rx_worker = self.receiver_worker.take();
         if stop_player || rx_worker.is_some() {
             self.owner = ActivePlaybackOwner::None;
@@ -377,38 +367,20 @@ impl CoordinatorState {
         self.sync_sender_flags();
         (true, rx_worker, stop_player)
     }
-
-    fn upnp_event_state(&self) -> UpnpEventState {
-        let track = if self.upnp_uri.is_empty() { 0 } else { 1 };
-        UpnpEventState {
-            state: self.upnp_state.to_string(),
-            status: self.upnp_status.to_string(),
-            uri: self.upnp_uri.clone(),
-            mode: "NORMAL".into(),
-            next: self.upnp_next_uri.clone(),
-            duration_sec: self.upnp_duration_secs.max(0.0) as u64,
-            track,
-            volume: self.volume_state.volume.min(100) as u8,
-            mute: self.volume_state.mute,
-        }
-    }
 }
 
-/// Unified OpenHome + UPnP AV coordinator owning the single [`Player`].
+/// OpenHome and Songcast coordinator owning the single [`Player`].
 pub struct EndpointCoordinator {
     player: Arc<Player>,
     state: Mutex<CoordinatorState>,
     runtime: tokio::runtime::Handle,
     allow_local_files: bool,
-    factory_default_volume: u8,
     songcast_interface: Ipv4Addr,
     songcast_tap: Mutex<Option<Arc<SongcastTap>>>,
     songcast_ev_tx: tokio_mpsc::UnboundedSender<SongcastEvent>,
     songcast_gen: AtomicU64,
     oh_events: EventHub,
     oh_registry: Mutex<Option<ServiceRegistry>>,
-    upnp_subs: Mutex<SubRegistry>,
-    upnp_wake: Notify,
     quiet: bool,
 }
 
@@ -420,11 +392,6 @@ pub struct CoordinatorChannels {
 
 impl EndpointCoordinator {
     pub fn new(init: CoordinatorInit) -> Result<(Arc<Self>, CoordinatorChannels), String> {
-        let factory_default_volume = if init.engine_config.exclusive {
-            tacet_audio::EXCLUSIVE_SAFE_VOLUME
-        } else {
-            100
-        };
         let (player, player_rx) = Player::new(init.engine_config)?;
         let (init_vol, init_mute) = player.volume_state();
         let player = Arc::new(player);
@@ -435,7 +402,7 @@ impl EndpointCoordinator {
             tap
         });
 
-        let mut sources = vec![
+        let sources = vec![
             Source {
                 name: "Playlist".into(),
                 source_type: SourceType::Playlist,
@@ -450,14 +417,6 @@ impl EndpointCoordinator {
                 system_name: "Receiver".into(),
             },
         ];
-        if init.enable_upnp {
-            sources.push(Source {
-                name: "UPnP AV".into(),
-                source_type: SourceType::UpnpAv,
-                visible: true,
-                system_name: "UpnpAv".into(),
-            });
-        }
 
         let volume_chars = VolumeCharacteristics {
             volume_max: 100,
@@ -479,7 +438,7 @@ impl EndpointCoordinator {
         let initial_state = CoordinatorState {
             product_info: ProductInfo {
                 manufacturer_name: "Tacet".into(),
-                manufacturer_info: "Audiophile OpenHome & UPnP/DLNA audio endpoint".into(),
+                manufacturer_info: "Audiophile OpenHome and Songcast audio endpoint".into(),
                 manufacturer_url: "https://github.com/nchapman/tacet-endpoint".into(),
                 manufacturer_image_uri: String::new(),
                 model_name: "Tacet Endpoint".into(),
@@ -518,7 +477,6 @@ impl EndpointCoordinator {
             shuffle: false,
             shuffle_order: Vec::new(),
             shuffle_seed: 0x9E37_79B9_7F4A_7C15,
-            playlist_protocol_info: sink_protocols(),
             counters: InfoCounters::default(),
             current_uri: String::new(),
             current_metadata: String::new(),
@@ -541,17 +499,8 @@ impl EndpointCoordinator {
                 SenderStatus::Disabled
             },
             sender_attributes: String::new(),
-            upnp_state: "NO_MEDIA_PRESENT",
-            upnp_status: "OK",
-            upnp_uri: String::new(),
-            upnp_meta: String::new(),
-            upnp_next_uri: String::new(),
-            upnp_next_meta: String::new(),
-            upnp_duration_secs: 0.0,
-            upnp_pos_secs: 0.0,
         };
 
-        let initial_upnp_ev = initial_state.upnp_event_state();
         let (songcast_ev_tx, songcast_ev_rx) = tokio_mpsc::unbounded_channel();
 
         let coord = Arc::new(Self {
@@ -559,15 +508,12 @@ impl EndpointCoordinator {
             state: Mutex::new(initial_state),
             runtime: init.runtime,
             allow_local_files: init.allow_local_files,
-            factory_default_volume,
             songcast_interface: init.songcast_interface,
             songcast_tap: Mutex::new(songcast_tap),
             songcast_ev_tx,
             songcast_gen: AtomicU64::new(0),
             oh_events: EventHub::new(),
             oh_registry: Mutex::new(None),
-            upnp_subs: Mutex::new(SubRegistry::new(initial_upnp_ev)),
-            upnp_wake: Notify::new(),
             quiet: init.quiet,
         });
 
@@ -604,18 +550,6 @@ impl EndpointCoordinator {
         &self.oh_events
     }
 
-    pub fn upnp_subs(&self) -> &Mutex<SubRegistry> {
-        &self.upnp_subs
-    }
-
-    pub fn upnp_event_state(&self) -> UpnpEventState {
-        self.state.lock().unwrap().upnp_event_state()
-    }
-
-    pub fn nudge_upnp(&self) {
-        self.upnp_wake.notify_one();
-    }
-
     pub fn notify_openhome(&self, slugs: &[&str]) {
         let Some(registry) = self.oh_registry.lock().unwrap().clone() else {
             return;
@@ -628,11 +562,6 @@ impl EndpointCoordinator {
                 self.oh_events.notify_snapshot(slug, &snap);
             }
         }
-    }
-
-    fn publish_upnp_events(&self) {
-        let ev = self.upnp_event_state();
-        self.upnp_subs.lock().unwrap().publish(ev);
     }
 
     fn sync_tap_enabled(&self) {
@@ -656,7 +585,6 @@ impl EndpointCoordinator {
         self.songcast_tap.lock().unwrap().take();
         self.oh_registry.lock().unwrap().take();
         self.oh_events.clear();
-        self.upnp_subs.lock().unwrap().close_all();
     }
 
     /// Open the current OpenHome Playlist track on `tacet-audio` and queue the gapless next track.
@@ -832,12 +760,10 @@ impl EndpointCoordinator {
             None,
             OpenPlaylistCurrent,
             SyncPlaylistNext,
-            SyncUpnpNext(Option<String>),
         }
 
         let mut follow = FollowUp::None;
         let mut notify_oh: Vec<&'static str> = Vec::new();
-        let mut notify_upnp = false;
         let mut tap_track: Option<(String, String)> = None;
 
         {
@@ -955,97 +881,6 @@ impl EndpointCoordinator {
                         ]);
                     }
                 },
-                ActivePlaybackOwner::UpnpAv => match ev {
-                    PlaybackEvent::Ready {
-                        spec,
-                        duration_secs,
-                        codec,
-                        lossless,
-                        active,
-                        ..
-                    } => {
-                        if !self.quiet {
-                            eprintln!(
-                                "tacet-endpoint: [UPnP AV] playing {} ({} Hz, {} ch, {}, exclusive={})",
-                                active.device_name,
-                                active.sample_rate,
-                                spec.channels,
-                                active.sample_format,
-                                active.exclusive
-                            );
-                        }
-                        let dur = duration_secs.unwrap_or(0.0).max(0.0);
-                        st.upnp_duration_secs = dur;
-                        st.upnp_status = "OK";
-                        if st.upnp_state != "PAUSED_PLAYBACK" {
-                            st.upnp_state = "PLAYING";
-                        }
-                        st.set_track_details(TrackDetails {
-                            duration: dur.round() as u32,
-                            bit_rate: 0,
-                            bit_depth: u32::from(spec.bits_per_sample),
-                            sample_rate: spec.sample_rate,
-                            lossless,
-                            codec_name: codec,
-                        });
-                        notify_upnp = true;
-                        notify_oh.extend_from_slice(&[SLUG_INFO, SLUG_TIME]);
-                    }
-                    PlaybackEvent::TrackChanged {
-                        url,
-                        spec,
-                        duration_secs,
-                        codec,
-                        lossless,
-                        ..
-                    } => {
-                        let promoted_meta = if st.upnp_next_uri == url {
-                            std::mem::take(&mut st.upnp_next_meta)
-                        } else {
-                            String::new()
-                        };
-                        st.upnp_uri = url.clone();
-                        st.upnp_meta = promoted_meta.clone();
-                        st.upnp_next_uri.clear();
-                        st.upnp_next_meta.clear();
-                        let dur = duration_secs.unwrap_or(0.0).max(0.0);
-                        st.upnp_duration_secs = dur;
-                        st.upnp_pos_secs = 0.0;
-                        st.upnp_state = "PLAYING";
-                        st.upnp_status = "OK";
-                        st.set_info_track(url, promoted_meta);
-                        st.set_track_details(TrackDetails {
-                            duration: dur.round() as u32,
-                            bit_rate: 0,
-                            bit_depth: u32::from(spec.bits_per_sample),
-                            sample_rate: spec.sample_rate,
-                            lossless,
-                            codec_name: codec,
-                        });
-                        follow = FollowUp::SyncUpnpNext(None);
-                        notify_upnp = true;
-                        notify_oh.extend_from_slice(&[SLUG_INFO, SLUG_TIME]);
-                    }
-                    PlaybackEvent::TrackEnded { .. } => {
-                        st.upnp_state = "STOPPED";
-                        st.upnp_pos_secs = 0.0;
-                        st.owner = ActivePlaybackOwner::None;
-                        st.active_session_id = 0;
-                        st.time.seconds = 0;
-                        notify_upnp = true;
-                        notify_oh.push(SLUG_TIME);
-                    }
-                    PlaybackEvent::Error { message, .. } => {
-                        if !self.quiet {
-                            eprintln!("tacet-endpoint: [UPnP AV] playback error: {message}");
-                        }
-                        st.upnp_state = "STOPPED";
-                        st.upnp_status = "ERROR_OCCURRED";
-                        st.owner = ActivePlaybackOwner::None;
-                        st.active_session_id = 0;
-                        notify_upnp = true;
-                    }
-                },
                 ActivePlaybackOwner::None | ActivePlaybackOwner::Receiver => {}
             }
         }
@@ -1059,14 +894,9 @@ impl EndpointCoordinator {
             FollowUp::None => {}
             FollowUp::OpenPlaylistCurrent => self.start_playlist_current_track(false),
             FollowUp::SyncPlaylistNext => self.sync_playlist_gapless_next(),
-            FollowUp::SyncUpnpNext(Some(uri)) => self.player.queue_next(&uri),
-            FollowUp::SyncUpnpNext(None) => self.player.clear_next(),
         }
         if !notify_oh.is_empty() {
             self.notify_openhome(&notify_oh);
-        }
-        if notify_upnp {
-            self.publish_upnp_events();
         }
     }
 
@@ -1138,7 +968,7 @@ impl EndpointCoordinator {
     }
 
     /// Background monitor task pumping `tacet-audio` events, Songcast events,
-    /// playback position ticks, hardware volume sync, and UPnP GENA expiry.
+    /// playback position ticks, and hardware volume sync.
     pub async fn run_monitor(
         self: Arc<Self>,
         player_rx: StdReceiver<PlaybackEvent>,
@@ -1158,56 +988,39 @@ impl EndpointCoordinator {
                 Some(sc_ev) = songcast_rx.recv() => {
                     self.handle_songcast_event(sc_ev);
                 }
-                _ = self.upnp_wake.notified() => {
-                    self.publish_upnp_events();
-                }
                 _ = tick.tick() => {
                     // Drain any pending tacet-audio events.
                     while let Ok(ev) = player_rx.try_recv() {
                         self.handle_player_event(ev);
                     }
 
-                    // Update playback position when Playlist or UPnP AV is playing.
-                    let (owner, playing) = {
+                    // Update playback position while Playlist is playing.
+                    let playing = {
                         let st = self.state.lock().unwrap();
-                        let playing = match st.owner {
-                            ActivePlaybackOwner::Playlist => {
-                                st.transport_state == TransportState::Playing
-                            }
-                            ActivePlaybackOwner::UpnpAv => st.upnp_state == "PLAYING",
-                            _ => false,
-                        };
-                        (st.owner, playing)
+                        st.owner == ActivePlaybackOwner::Playlist
+                            && st.transport_state == TransportState::Playing
                     };
                     if playing {
                         let pos = self.player.position();
                         let sec = pos.position_secs.max(0.0) as u32;
-                        let mut time_changed = false;
-                        {
+                        let time_changed = {
                             let mut st = self.state.lock().unwrap();
-                            if st.owner == owner {
-                                if owner == ActivePlaybackOwner::UpnpAv {
-                                    st.upnp_pos_secs = pos.position_secs.max(0.0);
-                                    if pos.duration_secs > 0.0 {
-                                        st.upnp_duration_secs = pos.duration_secs;
-                                    }
-                                }
-                                if st.time.seconds != sec {
-                                    st.time.seconds = sec;
-                                    time_changed = true;
-                                }
+                            if st.owner == ActivePlaybackOwner::Playlist && st.time.seconds != sec {
+                                st.time.seconds = sec;
+                                true
+                            } else {
+                                false
                             }
-                        }
+                        };
                         if time_changed {
                             self.notify_openhome(&[SLUG_TIME]);
                         }
                     }
 
-                    // Sync OS hardware volume every 500 ms and prune expired UPnP GENA subs.
+                    // Sync OS hardware volume every 500 ms.
                     let now = Instant::now();
                     if now.duration_since(last_vol_sync) >= Duration::from_millis(500) {
                         last_vol_sync = now;
-                        self.upnp_subs.lock().unwrap().expire_stale(now);
 
                         let (hw_vol, hw_mute) = self.player.sync_volume();
                         let vol_changed = {
@@ -1224,496 +1037,11 @@ impl EndpointCoordinator {
                         };
                         if vol_changed {
                             self.notify_openhome(&[SLUG_VOLUME]);
-                            self.publish_upnp_events();
                         }
                     }
                 }
             }
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Minimal UPnP AV / DLNA MediaRenderer:1 action dispatcher
-    // -----------------------------------------------------------------------
-
-    pub fn call_upnp(
-        &self,
-        service: &str,
-        action: &str,
-        args: &HashMap<String, String>,
-    ) -> Result<HashMap<String, String>, UpnpFault> {
-        match service {
-            AV => self.call_upnp_av(action, args),
-            RC => self.call_upnp_rc(action, args),
-            CM => self.call_upnp_cm(action, args),
-            _ => Err(UpnpFault::INVALID_ACTION),
-        }
-    }
-
-    fn require_instance_zero(args: &HashMap<String, String>) -> Result<(), UpnpFault> {
-        match args.get("InstanceID").map(|s| s.trim()) {
-            Some("0") => Ok(()),
-            _ => Err(UpnpFault::INVALID_INSTANCE),
-        }
-    }
-
-    fn call_upnp_av(
-        &self,
-        action: &str,
-        args: &HashMap<String, String>,
-    ) -> Result<HashMap<String, String>, UpnpFault> {
-        Self::require_instance_zero(args)?;
-        let mut out = HashMap::new();
-
-        match action {
-            "SetAVTransportURI" => {
-                let uri = args
-                    .get("CurrentURI")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
-                let meta = args.get("CurrentURIMetaData").cloned().unwrap_or_default();
-                if uri.len() > MAX_URI_BYTES || meta.len() > MAX_METADATA_BYTES {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-                if !uri.is_empty() && !self.allow_local_files && !is_http_uri(&uri) {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-
-                let (should_open, rx_worker, stop_player, switched_source) = {
-                    let mut st = self.state.lock().unwrap();
-                    let mut rx_worker = None;
-                    let mut stop_player = false;
-                    let mut switched_source = false;
-
-                    if !uri.is_empty()
-                        && let Some(idx) = st.source_index_of(&SourceType::UpnpAv)
-                        && st.source_index != idx
-                    {
-                        let (ch, w, sp) = st.switch_source_index(idx);
-                        switched_source = ch;
-                        rx_worker = w;
-                        stop_player = sp;
-                    }
-
-                    let was_playing = st.owner == ActivePlaybackOwner::UpnpAv
-                        && matches!(st.upnp_state, "PLAYING" | "TRANSITIONING");
-                    st.upnp_uri = uri.clone();
-                    st.upnp_meta = meta.clone();
-                    st.upnp_next_uri.clear();
-                    st.upnp_next_meta.clear();
-                    st.upnp_duration_secs = 0.0;
-                    st.upnp_pos_secs = 0.0;
-                    st.upnp_status = "OK";
-
-                    if uri.is_empty() {
-                        st.upnp_state = "NO_MEDIA_PRESENT";
-                        if st.owner == ActivePlaybackOwner::UpnpAv {
-                            st.owner = ActivePlaybackOwner::None;
-                            st.active_session_id = 0;
-                            stop_player = true;
-                        }
-                    } else {
-                        st.set_info_track(uri.clone(), meta);
-                        if was_playing {
-                            st.upnp_state = "TRANSITIONING";
-                        } else {
-                            st.upnp_state = "STOPPED";
-                            if st.owner == ActivePlaybackOwner::UpnpAv {
-                                st.owner = ActivePlaybackOwner::None;
-                                st.active_session_id = 0;
-                                stop_player = true;
-                            }
-                        }
-                    }
-                    (
-                        was_playing && !uri.is_empty(),
-                        rx_worker,
-                        stop_player,
-                        switched_source,
-                    )
-                };
-
-                if let Some(w) = rx_worker {
-                    w.stop();
-                }
-                if should_open {
-                    self.open_upnp_current(false)?;
-                } else if stop_player {
-                    self.player.stop();
-                }
-                self.sync_tap_enabled();
-                self.publish_upnp_events();
-                if switched_source {
-                    self.notify_openhome(&[
-                        SLUG_PRODUCT,
-                        SLUG_PLAYLIST,
-                        SLUG_RECEIVER,
-                        SLUG_INFO,
-                        SLUG_TIME,
-                        SLUG_SENDER,
-                    ]);
-                } else {
-                    self.notify_openhome(&[SLUG_INFO, SLUG_TIME]);
-                }
-            }
-            "SetNextAVTransportURI" => {
-                let next_uri = args
-                    .get("NextURI")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
-                let next_meta = args.get("NextURIMetaData").cloned().unwrap_or_default();
-                if next_uri.len() > MAX_URI_BYTES || next_meta.len() > MAX_METADATA_BYTES {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-                if !next_uri.is_empty() && !self.allow_local_files && !is_http_uri(&next_uri) {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-                let is_active = {
-                    let mut st = self.state.lock().unwrap();
-                    st.upnp_next_uri = next_uri.clone();
-                    st.upnp_next_meta = next_meta;
-                    st.owner == ActivePlaybackOwner::UpnpAv
-                };
-                if is_active {
-                    if next_uri.is_empty() {
-                        self.player.clear_next();
-                    } else {
-                        self.player.queue_next(&next_uri);
-                    }
-                }
-                self.publish_upnp_events();
-            }
-            "Play" => {
-                if let Some(speed) = args.get("Speed")
-                    && !speed.trim().is_empty()
-                    && speed.trim() != "1"
-                {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-
-                let (resume, has_uri, rx_worker, switched_source) = {
-                    let mut st = self.state.lock().unwrap();
-                    if st.upnp_uri.is_empty() {
-                        return Err(UpnpFault::TRANSITION_UNAVAILABLE);
-                    }
-                    let mut rx_worker = None;
-                    let mut switched_source = false;
-                    if let Some(idx) = st.source_index_of(&SourceType::UpnpAv)
-                        && st.source_index != idx
-                    {
-                        let (ch, w, _) = st.switch_source_index(idx);
-                        switched_source = ch;
-                        rx_worker = w;
-                        let uri = st.upnp_uri.clone();
-                        let meta = st.upnp_meta.clone();
-                        st.set_info_track(uri, meta);
-                    }
-                    st.standby = false;
-                    let resume = st.owner == ActivePlaybackOwner::UpnpAv
-                        && st.upnp_state == "PAUSED_PLAYBACK"
-                        && st.active_session_id != 0;
-                    if resume {
-                        st.upnp_state = "PLAYING";
-                    } else {
-                        st.upnp_state = "TRANSITIONING";
-                    }
-                    (resume, !st.upnp_uri.is_empty(), rx_worker, switched_source)
-                };
-
-                if let Some(w) = rx_worker {
-                    w.stop();
-                }
-                self.sync_tap_enabled();
-
-                if resume {
-                    self.player.play();
-                } else if has_uri {
-                    self.open_upnp_current(false)?;
-                }
-                self.publish_upnp_events();
-                if switched_source {
-                    self.notify_openhome(&[
-                        SLUG_PRODUCT,
-                        SLUG_PLAYLIST,
-                        SLUG_RECEIVER,
-                        SLUG_INFO,
-                        SLUG_TIME,
-                        SLUG_SENDER,
-                    ]);
-                }
-            }
-            "Pause" => {
-                let can_pause = {
-                    let mut st = self.state.lock().unwrap();
-                    if st.owner == ActivePlaybackOwner::UpnpAv
-                        && matches!(st.upnp_state, "PLAYING" | "TRANSITIONING")
-                    {
-                        st.upnp_state = "PAUSED_PLAYBACK";
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !can_pause {
-                    return Err(UpnpFault::TRANSITION_UNAVAILABLE);
-                }
-                self.player.pause();
-                self.publish_upnp_events();
-            }
-            "Stop" => {
-                let stop_player = {
-                    let mut st = self.state.lock().unwrap();
-                    if st.upnp_state != "NO_MEDIA_PRESENT" {
-                        st.upnp_state = "STOPPED";
-                    }
-                    st.upnp_pos_secs = 0.0;
-                    if st.owner == ActivePlaybackOwner::UpnpAv {
-                        st.owner = ActivePlaybackOwner::None;
-                        st.active_session_id = 0;
-                        st.time.seconds = 0;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if stop_player {
-                    self.player.stop();
-                }
-                self.publish_upnp_events();
-            }
-            "Seek" => {
-                let unit = args.get("Unit").map(|s| s.trim()).unwrap_or("");
-                if unit != "REL_TIME" {
-                    return Err(UpnpFault::SEEK_MODE_UNSUPPORTED);
-                }
-                let target_str = args.get("Target").map(|s| s.trim()).unwrap_or("");
-                let secs = parse_timestamp(target_str).ok_or(UpnpFault::ILLEGAL_SEEK_TARGET)?;
-
-                let active = {
-                    let st = self.state.lock().unwrap();
-                    st.owner == ActivePlaybackOwner::UpnpAv && st.active_session_id != 0
-                };
-                if !active {
-                    return Err(UpnpFault::TRANSITION_UNAVAILABLE);
-                }
-                self.player
-                    .seek(secs)
-                    .map_err(|_| UpnpFault::ACTION_FAILED)?;
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.upnp_pos_secs = secs;
-                    st.time.seconds = secs as u32;
-                }
-                self.notify_openhome(&[SLUG_TIME]);
-            }
-            "SetPlayMode" => {
-                let mode = args.get("NewPlayMode").map(|s| s.trim()).unwrap_or("");
-                if mode != "NORMAL" {
-                    return Err(UpnpFault::PLAY_MODE_UNSUPPORTED);
-                }
-            }
-            "GetCurrentTransportActions" => {
-                let st = self.state.lock().unwrap();
-                let actions = match st.upnp_state {
-                    "PLAYING" => "Stop,Pause,Seek",
-                    "PAUSED_PLAYBACK" => "Play,Stop,Seek",
-                    "STOPPED" if !st.upnp_uri.is_empty() => "Play,Stop",
-                    _ => "",
-                };
-                out.insert("Actions".into(), actions.into());
-            }
-            "GetTransportInfo" => {
-                let st = self.state.lock().unwrap();
-                out.insert("CurrentTransportState".into(), st.upnp_state.into());
-                out.insert("CurrentTransportStatus".into(), st.upnp_status.into());
-                out.insert("CurrentSpeed".into(), "1".into());
-            }
-            "GetPositionInfo" => {
-                let (pos_secs, dur_secs, uri, meta) = {
-                    let st = self.state.lock().unwrap();
-                    let active = st.owner == ActivePlaybackOwner::UpnpAv
-                        && matches!(st.upnp_state, "PLAYING" | "PAUSED_PLAYBACK");
-                    let p = if active {
-                        self.player.position().position_secs.max(0.0)
-                    } else {
-                        st.upnp_pos_secs
-                    };
-                    (
-                        p,
-                        st.upnp_duration_secs,
-                        st.upnp_uri.clone(),
-                        st.upnp_meta.clone(),
-                    )
-                };
-                let track = if uri.is_empty() { "0" } else { "1" };
-                let rel = format_timestamp(pos_secs as u64);
-                let dur = format_timestamp(dur_secs.max(0.0) as u64);
-                out.insert("Track".into(), track.into());
-                out.insert("TrackDuration".into(), dur);
-                out.insert("TrackMetaData".into(), meta);
-                out.insert("TrackURI".into(), uri);
-                out.insert("RelTime".into(), rel.clone());
-                out.insert("AbsTime".into(), rel);
-                out.insert("RelCount".into(), "2147483647".into());
-                out.insert("AbsCount".into(), "2147483647".into());
-            }
-            "GetMediaInfo" => {
-                let st = self.state.lock().unwrap();
-                let nr = if st.upnp_uri.is_empty() { "0" } else { "1" };
-                let dur = format_timestamp(st.upnp_duration_secs.max(0.0) as u64);
-                out.insert("NrTracks".into(), nr.into());
-                out.insert("MediaDuration".into(), dur);
-                out.insert("CurrentURI".into(), st.upnp_uri.clone());
-                out.insert("CurrentURIMetaData".into(), st.upnp_meta.clone());
-                out.insert("NextURI".into(), st.upnp_next_uri.clone());
-                out.insert("NextURIMetaData".into(), st.upnp_next_meta.clone());
-                out.insert("PlayMedium".into(), "NETWORK".into());
-                out.insert("RecordMedium".into(), "NOT_IMPLEMENTED".into());
-                out.insert("WriteStatus".into(), "NOT_IMPLEMENTED".into());
-            }
-            "GetDeviceCapabilities" => {
-                out.insert("PlayMedia".into(), "NETWORK".into());
-                out.insert("RecMedia".into(), "NOT_IMPLEMENTED".into());
-                out.insert("RecQualityModes".into(), "NOT_IMPLEMENTED".into());
-            }
-            "Next" | "Previous" => {
-                return Err(UpnpFault::TRANSITION_UNAVAILABLE);
-            }
-            "GetTransportSettings" => {
-                out.insert("PlayMode".into(), "NORMAL".into());
-                out.insert("RecQualityMode".into(), "NOT_IMPLEMENTED".into());
-            }
-            _ => return Err(UpnpFault::INVALID_ACTION),
-        }
-
-        Ok(out)
-    }
-
-    fn open_upnp_current(&self, paused: bool) -> Result<(), UpnpFault> {
-        let sid = self.player.reserve_session_id();
-        let (uri, next_uri) = {
-            let mut st = self.state.lock().unwrap();
-            if st.upnp_uri.is_empty() {
-                return Err(UpnpFault::TRANSITION_UNAVAILABLE);
-            }
-            st.owner = ActivePlaybackOwner::UpnpAv;
-            st.active_session_id = sid;
-            (st.upnp_uri.clone(), st.upnp_next_uri.clone())
-        };
-        self.player.open_with_id(sid, &uri, paused).map_err(|err| {
-            if !self.quiet {
-                eprintln!("tacet-endpoint: [UPnP AV] open failed: {err}");
-            }
-            let mut st = self.state.lock().unwrap();
-            if st.active_session_id == sid {
-                st.upnp_state = "STOPPED";
-                st.upnp_status = "ERROR_OCCURRED";
-                st.owner = ActivePlaybackOwner::None;
-                st.active_session_id = 0;
-            }
-            UpnpFault::ACTION_FAILED
-        })?;
-        if !next_uri.is_empty() {
-            self.player.queue_next(&next_uri);
-        }
-        Ok(())
-    }
-
-    fn call_upnp_rc(
-        &self,
-        action: &str,
-        args: &HashMap<String, String>,
-    ) -> Result<HashMap<String, String>, UpnpFault> {
-        Self::require_instance_zero(args)?;
-        let mut out = HashMap::new();
-
-        match action {
-            "ListPresets" => {
-                out.insert("CurrentPresetNameList".into(), "FactoryDefaults".into());
-            }
-            "SelectPreset" => {
-                if args.get("PresetName").map(|s| s.trim()) != Some("FactoryDefaults") {
-                    return Err(UpnpFault::INVALID_ARGS);
-                }
-                let _ = self.apply_volume(self.factory_default_volume);
-                let _ = self.apply_mute(false);
-            }
-            "GetVolume" => {
-                require_master_channel(args)?;
-                let vol = self.state.lock().unwrap().volume_state.volume;
-                out.insert("CurrentVolume".into(), vol.to_string());
-            }
-            "SetVolume" => {
-                require_master_channel(args)?;
-                let raw = args
-                    .get("DesiredVolume")
-                    .map(|s| s.trim())
-                    .ok_or(UpnpFault::INVALID_ARGS)?;
-                let vol: u8 = raw
-                    .parse()
-                    .ok()
-                    .filter(|&v| v <= 100)
-                    .ok_or(UpnpFault::INVALID_ARGS)?;
-                self.apply_volume(vol)
-                    .map_err(|_| UpnpFault::ACTION_FAILED)?;
-            }
-            "GetMute" => {
-                require_master_channel(args)?;
-                let mute = self.state.lock().unwrap().volume_state.mute;
-                out.insert("CurrentMute".into(), if mute { "1" } else { "0" }.into());
-            }
-            "SetMute" => {
-                require_master_channel(args)?;
-                let raw = args
-                    .get("DesiredMute")
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .ok_or(UpnpFault::INVALID_ARGS)?;
-                let mute = match raw.as_str() {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err(UpnpFault::INVALID_ARGS),
-                };
-                self.apply_mute(mute)
-                    .map_err(|_| UpnpFault::ACTION_FAILED)?;
-            }
-            _ => return Err(UpnpFault::INVALID_ACTION),
-        }
-
-        Ok(out)
-    }
-
-    fn call_upnp_cm(
-        &self,
-        action: &str,
-        args: &HashMap<String, String>,
-    ) -> Result<HashMap<String, String>, UpnpFault> {
-        let mut out = HashMap::new();
-        match action {
-            "GetProtocolInfo" => {
-                out.insert("Source".into(), String::new());
-                out.insert("Sink".into(), sink_protocols());
-            }
-            "GetCurrentConnectionIDs" => {
-                out.insert("ConnectionIDs".into(), "0".into());
-            }
-            "GetCurrentConnectionInfo" => {
-                if args.get("ConnectionID").map(|s| s.trim()) != Some("0") {
-                    return Err(UpnpFault {
-                        code: 706,
-                        desc: "Invalid connection reference",
-                    });
-                }
-                out.insert("RcsID".into(), "0".into());
-                out.insert("AVTransportID".into(), "0".into());
-                out.insert("ProtocolInfo".into(), String::new());
-                out.insert("PeerConnectionManager".into(), String::new());
-                out.insert("PeerConnectionID".into(), "-1".into());
-                out.insert("Direction".into(), "Input".into());
-                out.insert("Status".into(), "OK".into());
-            }
-            _ => return Err(UpnpFault::INVALID_ACTION),
-        }
-        Ok(out)
     }
 
     fn apply_volume(&self, vol: u8) -> Result<(), String> {
@@ -1725,7 +1053,6 @@ impl EndpointCoordinator {
             st.volume_state.volume = u32::from(clamped);
         }
         self.notify_openhome(&[SLUG_VOLUME]);
-        self.publish_upnp_events();
         Ok(())
     }
 
@@ -1736,15 +1063,7 @@ impl EndpointCoordinator {
             st.volume_state.mute = mute;
         }
         self.notify_openhome(&[SLUG_VOLUME]);
-        self.publish_upnp_events();
         Ok(())
-    }
-}
-
-fn require_master_channel(args: &HashMap<String, String>) -> Result<(), UpnpFault> {
-    match args.get("Channel").map(|s| s.trim()) {
-        Some("Master") => Ok(()),
-        _ => Err(UpnpFault::INVALID_ARGS),
     }
 }
 
@@ -1791,7 +1110,6 @@ impl ProductService for EndpointCoordinator {
                 self.player.stop();
             }
             self.sync_tap_enabled();
-            self.publish_upnp_events();
             self.notify_openhome(&[
                 SLUG_PRODUCT,
                 SLUG_PLAYLIST,
@@ -1815,9 +1133,6 @@ impl ProductService for EndpointCoordinator {
             if standby {
                 st.transport_state = TransportState::Stopped;
                 st.receiver_state = ReceiverState::Stopped;
-                if st.upnp_state != "NO_MEDIA_PRESENT" {
-                    st.upnp_state = "STOPPED";
-                }
                 st.sync_sender_flags();
                 true
             } else {
@@ -1827,7 +1142,6 @@ impl ProductService for EndpointCoordinator {
         };
         if stop {
             self.stop_active_playback();
-            self.publish_upnp_events();
         } else {
             self.sync_tap_enabled();
         }
@@ -1847,23 +1161,19 @@ impl PlaylistService for EndpointCoordinator {
             Load,
             Stop,
         }
-        let (act, rx_worker, switched_upnp) = {
+        let (act, rx_worker) = {
             let mut st = self.state.lock().unwrap();
             let mut rx_worker = None;
-            let mut switched_upnp = false;
-            if !st.is_source_type_active(&SourceType::Playlist) {
-                let was_upnp = st.is_source_type_active(&SourceType::UpnpAv);
-                if let Some(idx) = st.source_index_of(&SourceType::Playlist) {
-                    let (_, w, _) = st.switch_source_index(idx);
-                    rx_worker = w;
-                    switched_upnp = was_upnp;
-                }
+            if !st.is_source_type_active(&SourceType::Playlist)
+                && let Some(idx) = st.source_index_of(&SourceType::Playlist)
+            {
+                (_, rx_worker, _) = st.switch_source_index(idx);
             }
             st.standby = false;
             if st.tracks.is_empty() {
                 st.transport_state = TransportState::Stopped;
                 st.sync_sender_flags();
-                (Action::Stop, rx_worker, switched_upnp)
+                (Action::Stop, rx_worker)
             } else {
                 if st.current_id == 0 {
                     st.select_track_by_idx(0);
@@ -1875,9 +1185,9 @@ impl PlaylistService for EndpointCoordinator {
                 if can_resume {
                     st.transport_state = TransportState::Playing;
                     st.sync_sender_flags();
-                    (Action::Resume, rx_worker, switched_upnp)
+                    (Action::Resume, rx_worker)
                 } else {
-                    (Action::Load, rx_worker, switched_upnp)
+                    (Action::Load, rx_worker)
                 }
             }
         };
@@ -1899,9 +1209,6 @@ impl PlaylistService for EndpointCoordinator {
                 self.stop_active_playback();
                 self.notify_openhome(&[SLUG_SENDER]);
             }
-        }
-        if switched_upnp {
-            self.publish_upnp_events();
         }
         Ok(())
     }
@@ -2087,67 +1394,53 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn seek_id(&self, id: u32) -> ActionResult<()> {
-        let (rx_worker, switched_upnp) = {
+        let rx_worker = {
             let mut st = self.state.lock().unwrap();
             let mut rx_worker = None;
-            let mut switched_upnp = false;
             let pos = st
                 .tracks
                 .iter()
                 .position(|t| t.id == id)
                 .ok_or_else(OhFault::invalid_id)?;
-            if !st.is_source_type_active(&SourceType::Playlist) {
-                let was_upnp = st.is_source_type_active(&SourceType::UpnpAv);
-                if let Some(idx) = st.source_index_of(&SourceType::Playlist) {
-                    let (_, w, _) = st.switch_source_index(idx);
-                    rx_worker = w;
-                    switched_upnp = was_upnp;
-                }
+            if !st.is_source_type_active(&SourceType::Playlist)
+                && let Some(idx) = st.source_index_of(&SourceType::Playlist)
+            {
+                (_, rx_worker, _) = st.switch_source_index(idx);
             }
             st.standby = false;
             st.select_track_by_idx(pos);
-            (rx_worker, switched_upnp)
+            rx_worker
         };
         if let Some(w) = rx_worker {
             w.stop();
         }
         self.start_playlist_current_track(false);
         self.notify_openhome(&[SLUG_SENDER]);
-        if switched_upnp {
-            self.publish_upnp_events();
-        }
         Ok(())
     }
 
     fn seek_index(&self, index: u32) -> ActionResult<()> {
-        let (rx_worker, switched_upnp) = {
+        let rx_worker = {
             let mut st = self.state.lock().unwrap();
             let pos = index as usize;
             if pos >= st.tracks.len() {
                 return Err(OhFault::invalid_index());
             }
             let mut rx_worker = None;
-            let mut switched_upnp = false;
-            if !st.is_source_type_active(&SourceType::Playlist) {
-                let was_upnp = st.is_source_type_active(&SourceType::UpnpAv);
-                if let Some(idx) = st.source_index_of(&SourceType::Playlist) {
-                    let (_, w, _) = st.switch_source_index(idx);
-                    rx_worker = w;
-                    switched_upnp = was_upnp;
-                }
+            if !st.is_source_type_active(&SourceType::Playlist)
+                && let Some(idx) = st.source_index_of(&SourceType::Playlist)
+            {
+                (_, rx_worker, _) = st.switch_source_index(idx);
             }
             st.standby = false;
             st.select_track_by_idx(pos);
-            (rx_worker, switched_upnp)
+            rx_worker
         };
         if let Some(w) = rx_worker {
             w.stop();
         }
         self.start_playlist_current_track(false);
         self.notify_openhome(&[SLUG_SENDER]);
-        if switched_upnp {
-            self.publish_upnp_events();
-        }
         Ok(())
     }
 
@@ -2364,7 +1657,7 @@ impl PlaylistService for EndpointCoordinator {
     }
 
     fn protocol_info(&self) -> String {
-        self.state.lock().unwrap().playlist_protocol_info.clone()
+        PLAYLIST_PROTOCOL_INFO.into()
     }
 }
 
@@ -2460,17 +1753,13 @@ impl VolumeService for EndpointCoordinator {
 
 impl ReceiverService for EndpointCoordinator {
     fn play(&self) -> ActionResult<()> {
-        let (uri, rx_worker, switched_upnp) = {
+        let (uri, rx_worker) = {
             let mut st = self.state.lock().unwrap();
             let mut rx_worker = None;
-            let mut switched_upnp = false;
-            if !st.is_source_type_active(&SourceType::Receiver) {
-                let was_upnp = st.is_source_type_active(&SourceType::UpnpAv);
-                if let Some(idx) = st.source_index_of(&SourceType::Receiver) {
-                    let (_, w, _) = st.switch_source_index(idx);
-                    rx_worker = w;
-                    switched_upnp = was_upnp;
-                }
+            if !st.is_source_type_active(&SourceType::Receiver)
+                && let Some(idx) = st.source_index_of(&SourceType::Receiver)
+            {
+                (_, rx_worker, _) = st.switch_source_index(idx);
             }
             st.standby = false;
             let uri = st.receiver_uri.clone();
@@ -2478,7 +1767,7 @@ impl ReceiverService for EndpointCoordinator {
                 st.receiver_state = ReceiverState::Stopped;
             }
             st.sync_sender_flags();
-            (uri, rx_worker, switched_upnp)
+            (uri, rx_worker)
         };
 
         if let Some(w) = rx_worker {
@@ -2490,14 +1779,11 @@ impl ReceiverService for EndpointCoordinator {
             self.start_songcast_stream(&uri);
         }
         self.notify_openhome(&[SLUG_SENDER]);
-        if switched_upnp {
-            self.publish_upnp_events();
-        }
         Ok(())
     }
 
     fn stop(&self) -> ActionResult<()> {
-        // Per docs/oracle.md (BubbleUPnP compat): do not reset Product.SourceIndex.
+        // Stopping the receiver must not reset Product.SourceIndex.
         let (was_receiver, rx_worker) = {
             let mut st = self.state.lock().unwrap();
             st.receiver_state = ReceiverState::Stopped;
@@ -2589,5 +1875,40 @@ impl SenderService for EndpointCoordinator {
 
     fn attributes(&self) -> String {
         self.state.lock().unwrap().sender_attributes.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn product_exposes_only_playlist_and_songcast_sources() {
+        let (coordinator, _channels) = EndpointCoordinator::new(CoordinatorInit {
+            room: "Room".into(),
+            name: "Endpoint".into(),
+            allow_local_files: false,
+            songcast_interface: Ipv4Addr::LOCALHOST,
+            sender: None,
+            sender_metadata: String::new(),
+            engine_config: EngineConfig {
+                audio_device: "null".into(),
+                ..Default::default()
+            },
+            runtime: tokio::runtime::Handle::current(),
+            quiet: true,
+        })
+        .unwrap();
+        let sources = coordinator.sources();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_type, SourceType::Playlist);
+        assert_eq!(sources[1].source_type, SourceType::Receiver);
+        ReceiverService::play(&*coordinator).unwrap();
+        assert_eq!(coordinator.source_index(), 1);
+        assert!(coordinator.set_source_index(2).is_err());
+        assert_eq!(coordinator.source_index(), 1);
+        PlaylistService::play(&*coordinator).unwrap();
+        assert_eq!(coordinator.source_index(), 0);
+        coordinator.shutdown();
     }
 }

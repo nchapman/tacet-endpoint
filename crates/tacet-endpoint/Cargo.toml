@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "OpenHome Media, Songcast, and UPnP/DLNA audiophile audio endpoint powered by tacet-audio"
+description = "OpenHome Media and Songcast audiophile audio endpoint powered by tacet-audio"
 
 [dependencies]
 tacet-audio = { path = "../tacet-audio" }
@@ -13,17 +13,17 @@ openhome-core = { git = "https://github.com/nchapman/openhome-rs" }
 openhome-server = { git = "https://github.com/nchapman/openhome-rs" }
 openhome-songcast = { git = "https://github.com/nchapman/openhome-rs" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "macros", "io-util"] }
-hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 http-body-util = "0.1"
 bytes = "1"
 socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.15"
-quick-xml = "0.37"
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+hyper = { version = "1", features = ["client"] }
 openhome-client = { git = "https://github.com/nchapman/openhome-rs" }

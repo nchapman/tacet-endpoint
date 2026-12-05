@@ -1,18 +1,12 @@
 """Independent control-point adapter built on async_upnp_client.
 
-Builds typed actions directly from the target device's SCPDs for both OpenHome
-Media and standard UPnP AV services.
+Builds typed OpenHome actions from the target device's SCPDs.
 """
 from urllib.parse import urlsplit
 
 from async_upnp_client.client import UpnpRequester
 from async_upnp_client.const import HttpResponse
 from async_upnp_client.client_factory import UpnpFactory
-
-# Standard UPnP AV service URNs
-AV = 'urn:schemas-upnp-org:service:AVTransport:1'
-RC = 'urn:schemas-upnp-org:service:RenderingControl:1'
-CM = 'urn:schemas-upnp-org:service:ConnectionManager:1'
 
 # OpenHome Media service URNs
 OH_PRODUCT = 'urn:av-openhome-org:service:Product:1'
@@ -57,7 +51,6 @@ class ControlPoint:
     def __init__(self, requester, device):
         self.requester = requester
         self.device = device
-        self.exercised = set()
 
     @classmethod
     async def connect(cls, location, requester):
@@ -76,5 +69,4 @@ class ControlPoint:
         expected = {a.name for a in cmd.out_arguments()}
         if set(reply) != expected:
             raise AssertionError(f'{action}: expected outputs {expected}, received {set(reply)}')
-        self.exercised.add((urn, action))
         return reply

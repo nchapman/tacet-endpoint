@@ -1,7 +1,7 @@
 //! `tacet-audio` — Cross-platform audiophile playback engine.
 //!
-//! Designed for both the standalone `tacet-endpoint` OpenHome + UPnP/DLNA
-//! renderer and direct in-process embedding inside Tauri desktop applications.
+//! Designed for both the standalone `tacet-endpoint` OpenHome + Songcast
+//! endpoint and direct in-process embedding inside Tauri desktop applications.
 
 pub mod decoder;
 pub mod engine;

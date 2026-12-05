@@ -32,7 +32,6 @@ struct CliArgs {
     name: String,
     uuid: String,
     no_ssdp: bool,
-    no_upnp: bool,
     no_sender: bool,
     tracks: Vec<String>,
     help: bool,
@@ -72,7 +71,6 @@ fn parse_args(raw: &[String]) -> Result<CliArgs, String> {
             "list-devices" => out.list_devices = true,
             "exclusive" => out.exclusive = true,
             "no-ssdp" => out.no_ssdp = true,
-            "no-upnp" => out.no_upnp = true,
             "no-sender" => out.no_sender = true,
             "device" => out.device = next_val(&mut i, inline_val, "device")?,
             "serve" => out.serve = next_val(&mut i, inline_val, "serve")?,
@@ -102,7 +100,7 @@ fn print_usage() {
                tacet-endpoint -serve LAN-IP-OR-IFACE:PORT [flags]\n\
                tacet-endpoint -list-devices | -version\n\n\
          Flags:\n\
-           -serve ADDR        host OpenHome + UPnP/DLNA endpoint on IPv4:port or iface:port (e.g. en0:49152)\n\
+           -serve ADDR        host OpenHome + Songcast endpoint on IPv4:port or iface:port (e.g. en0:49152)\n\
            -room NAME         OpenHome room name (default: value of -name)\n\
            -name NAME         device friendly name (default \"Tacet Endpoint\")\n\
            -controller CIDR   optional trusted controller IPv4 or LAN CIDR allowlist (comma-separated)\n\
@@ -111,7 +109,6 @@ fn print_usage() {
            -volume 0-100      initial volume\n\
            -uuid UUID         override stable OpenHome UUID\n\
            -no-ssdp           disable multicast SSDP discovery\n\
-           -no-upnp           disable basic UPnP/DLNA MediaRenderer:1 compatibility device\n\
            -no-sender         disable OpenHome Songcast Sender:1 multi-room leader rebroadcast\n\
            -list-devices      list audio output device IDs and exit\n\
            -version           print version and exit"
@@ -161,7 +158,6 @@ async fn main() -> ExitCode {
             name: args.name,
             uuid: args.uuid,
             no_ssdp: args.no_ssdp,
-            no_upnp: args.no_upnp,
             no_sender: args.no_sender,
             allow_local_files: false,
             audio_device: if args.device.is_empty() {
@@ -208,11 +204,10 @@ async fn main() -> ExitCode {
         || args.room.is_some()
         || !args.uuid.is_empty()
         || args.no_ssdp
-        || args.no_upnp
         || args.no_sender
     {
         eprintln!(
-            "tacet-endpoint: -controller, -room, -uuid, -no-ssdp, -no-upnp, and -no-sender require -serve"
+            "tacet-endpoint: -controller, -room, -uuid, -no-ssdp, and -no-sender require -serve"
         );
         return ExitCode::from(1);
     }

@@ -1,11 +1,9 @@
-//! `tacet-endpoint` — Self-contained OpenHome Media, Songcast, and minimal
-//! UPnP/DLNA audiophile audio endpoint powered by `tacet-audio` and `openhome-rs`.
+//! OpenHome Media and Songcast audio endpoint powered by `tacet-audio` and `openhome-rs`.
 
 pub mod coordinator;
 pub mod http;
 pub mod songcast;
 pub mod ssdp;
-pub mod upnp;
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
@@ -24,12 +22,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::coordinator::{CoordinatorInit, EndpointCoordinator};
-use crate::http::{ControllerFilter, HttpState, UpnpHttpConfig, serve_http};
+use crate::http::{ControllerFilter, HttpState, serve_http};
 use crate::ssdp::{SsdpDevice, run_ssdp};
-use crate::upnp::schema::{
-    DEVICE_TYPE as UPNP_DEVICE_TYPE, SERVICES as UPNP_SERVICES, device_xml as upnp_device_xml,
-    service_type as upnp_service_type,
-};
 
 /// Configuration for hosting a `tacet-endpoint` instance.
 #[derive(Debug, Clone)]
@@ -41,15 +35,13 @@ pub struct EndpointConfig {
     pub controller: Option<String>,
     /// OpenHome room name advertised via `Product:1` (defaults to `name` if `None`/empty).
     pub room: Option<String>,
-    /// Device friendly name. The UPnP AV compat device advertises `"<name> (UPnP)"`.
+    /// Device friendly name.
     pub name: String,
     /// Optional explicit UUID (with or without `uuid:` prefix). Derived stably
     /// from the machine hostname when empty.
     pub uuid: String,
     /// Disable UDP multicast SSDP announcements and `M-SEARCH` responses.
     pub no_ssdp: bool,
-    /// Disable the minimal UPnP/DLNA `MediaRenderer:1` compatibility device.
-    pub no_upnp: bool,
     /// Disable OpenHome `Sender:1` multi-room Songcast leader rebroadcasting.
     pub no_sender: bool,
     /// Whether network control points may load `file://` or local filesystem paths.
@@ -74,7 +66,6 @@ impl Default for EndpointConfig {
             name: "Tacet Endpoint".into(),
             uuid: String::new(),
             no_ssdp: false,
-            no_upnp: false,
             no_sender: false,
             allow_local_files: false,
             audio_device: "auto".into(),
@@ -159,16 +150,6 @@ pub fn resolve_udn(explicit: &str) -> Result<String, String> {
     Ok(format!("uuid:{u}"))
 }
 
-/// Derive a distinct, deterministic UDN for the co-hosted UPnP AV `MediaRenderer:1`
-/// compatibility device from the primary OpenHome UDN.
-pub fn derive_upnp_udn(openhome_udn: &str) -> String {
-    let u = Uuid::new_v5(
-        &Uuid::NAMESPACE_DNS,
-        format!("{openhome_udn}:upnp-av").as_bytes(),
-    );
-    format!("uuid:{u}")
-}
-
 fn hostname_str() -> String {
     #[cfg(unix)]
     {
@@ -191,13 +172,11 @@ fn hostname_str() -> String {
         .unwrap_or_else(|| "tacet-endpoint".into())
 }
 
-/// Running OpenHome + Songcast + optional UPnP/DLNA endpoint handle.
+/// Running OpenHome + Songcast endpoint handle.
 pub struct RunningEndpoint {
     local_addr: SocketAddr,
     openhome_udn: String,
     openhome_url: String,
-    upnp_udn: Option<String>,
-    upnp_url: Option<String>,
     sender_uri: Option<String>,
     coordinator: Arc<EndpointCoordinator>,
     sender: Option<Arc<SongcastSender>>,
@@ -230,7 +209,6 @@ impl RunningEndpoint {
 
         let binding = resolve_listen(&cfg.listen)?;
         let openhome_udn = resolve_udn(&cfg.uuid)?;
-        let upnp_udn = (!cfg.no_upnp).then(|| derive_upnp_udn(&openhome_udn));
         validate_target(&cfg.audio_device)?;
 
         let exclusive = is_exclusive_target(&cfg.audio_device, cfg.exclusive);
@@ -268,7 +246,6 @@ impl RunningEndpoint {
         let (coordinator, channels) = EndpointCoordinator::new(CoordinatorInit {
             room: room.clone(),
             name: name.clone(),
-            enable_upnp: !cfg.no_upnp,
             allow_local_files: cfg.allow_local_files,
             songcast_interface: *binding.bind_addr.ip(),
             sender: sender.clone(),
@@ -294,7 +271,7 @@ impl RunningEndpoint {
             friendly_name: oh_friendly_name,
             manufacturer: "Tacet".to_string(),
             manufacturer_url: Some("https://github.com/nchapman/tacet-endpoint".to_string()),
-            model_description: Some("Tacet Audiophile OpenHome & UPnP/DLNA Endpoint".to_string()),
+            model_description: Some("Tacet Audiophile OpenHome Endpoint".to_string()),
             model_name: "Tacet Endpoint".to_string(),
             model_number: Some(env!("CARGO_PKG_VERSION").to_string()),
             model_url: Some("https://github.com/nchapman/tacet-endpoint".to_string()),
@@ -314,15 +291,6 @@ impl RunningEndpoint {
 
         let base_url = format!("http://{}:{}", binding.advertise_ip, local_addr.port());
         let openhome_url = format!("{base_url}/description.xml");
-        let upnp_url = upnp_udn
-            .as_ref()
-            .map(|_| format!("{base_url}/upnp/description.xml"));
-
-        let upnp_http = upnp_udn.as_ref().map(|udn| {
-            let upnp_name = format!("{name} (UPnP)");
-            Arc::new(UpnpHttpConfig::new(upnp_device_xml(&upnp_name, udn)))
-        });
-
         let server_header = Arc::new(format!(
             "{}/1.0 UPnP/1.1 tacet-endpoint/{}",
             std::env::consts::OS,
@@ -340,7 +308,6 @@ impl RunningEndpoint {
         let http_state = HttpState {
             oh_description_xml,
             oh_registry: oh_registry.clone(),
-            upnp: upnp_http,
             coordinator: Arc::clone(&coordinator),
             filter,
             server_header: Arc::clone(&server_header),
@@ -348,7 +315,6 @@ impl RunningEndpoint {
         let http_task = tokio::spawn(serve_http(listener, http_state, shutdown_rx.clone()));
 
         let ssdp_task = if !cfg.no_ssdp {
-            let mut ssdp_devices = Vec::new();
             let mut oh_targets = vec![
                 UPNP_ROOT_DEVICE.to_string(),
                 openhome_udn.clone(),
@@ -357,34 +323,18 @@ impl RunningEndpoint {
             for urn in oh_registry.service_type_urns() {
                 oh_targets.push(urn.to_string());
             }
-            ssdp_devices.push(SsdpDevice {
+            let device = SsdpDevice {
                 udn: openhome_udn.clone(),
                 location: openhome_url.clone(),
                 targets: oh_targets,
-            });
-
-            if let (Some(u_udn), Some(u_loc)) = (&upnp_udn, &upnp_url) {
-                let mut u_targets = vec![
-                    UPNP_ROOT_DEVICE.to_string(),
-                    u_udn.clone(),
-                    UPNP_DEVICE_TYPE.to_string(),
-                ];
-                for &svc in UPNP_SERVICES {
-                    u_targets.push(upnp_service_type(svc));
-                }
-                ssdp_devices.push(SsdpDevice {
-                    udn: u_udn.clone(),
-                    location: u_loc.clone(),
-                    targets: u_targets,
-                });
-            }
+            };
 
             let advertise_ip = binding.advertise_ip;
             let hdr = (*server_header).clone();
             let rx = shutdown_rx.clone();
             let quiet = cfg.quiet;
             Some(tokio::spawn(async move {
-                if let Err(e) = run_ssdp(ssdp_devices, advertise_ip, hdr, rx).await
+                if let Err(e) = run_ssdp(device, advertise_ip, hdr, rx).await
                     && !quiet
                 {
                     eprintln!("tacet-endpoint: SSDP error: {e}");
@@ -398,8 +348,6 @@ impl RunningEndpoint {
             local_addr,
             openhome_udn,
             openhome_url,
-            upnp_udn,
-            upnp_url,
             sender_uri,
             coordinator,
             sender,
@@ -421,14 +369,6 @@ impl RunningEndpoint {
 
     pub fn openhome_url(&self) -> &str {
         &self.openhome_url
-    }
-
-    pub fn upnp_udn(&self) -> Option<&str> {
-        self.upnp_udn.as_deref()
-    }
-
-    pub fn upnp_url(&self) -> Option<&str> {
-        self.upnp_url.as_deref()
     }
 
     pub fn sender_uri(&self) -> Option<&str> {
@@ -502,21 +442,17 @@ pub async fn serve<W: Write>(
         .to_string();
     let name_label = cfg.name.trim().to_string();
     let ssdp_enabled = !cfg.no_ssdp;
-    let upnp_enabled = !cfg.no_upnp;
 
     let endpoint = RunningEndpoint::start(cfg).await?;
 
     let _ = writeln!(out, "{name_label} ({})", endpoint.openhome_udn());
     let _ = writeln!(out, "TACET_OPENHOME_URL={}", endpoint.openhome_url());
-    if let Some(u) = endpoint.upnp_url() {
-        let _ = writeln!(out, "TACET_UPNP_URL={u}");
-    }
     if let Some(sc) = endpoint.sender_uri() {
         let _ = writeln!(out, "TACET_SONGCAST_URL={sc}");
     }
     let _ = writeln!(
         out,
-        "Room: {room_label} · Controller: {controller_label} · SSDP: {ssdp_enabled} · UPnP AV: {upnp_enabled} · Engine: tacet-audio"
+        "Room: {room_label} · Controller: {controller_label} · SSDP: {ssdp_enabled} · Engine: tacet-audio"
     );
     let _ = out.flush();
 

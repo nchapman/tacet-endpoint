@@ -1,10 +1,4 @@
-//! Unified dual-device SSDP announcer & `M-SEARCH` responder backed by
-//! `openhome_core::ssdp`.
-//!
-//! Advertises both the OpenHome `Source:1` device and (when enabled) the
-//! minimal UPnP AV `MediaRenderer:1` device over a single UDP multicast socket
-//! so each virtual device keeps its own UDN and `LOCATION` URL cleanly on all
-//! platforms (macOS, Linux, Windows).
+//! SSDP announcer and `M-SEARCH` responder for the OpenHome `Source:1` device.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -19,7 +13,7 @@ use tokio::sync::watch;
 
 const MAX_AGE_SECS: u32 = 1800;
 
-/// One virtual UPnP root device advertised via SSDP.
+/// The OpenHome root device advertised via SSDP.
 #[derive(Debug, Clone)]
 pub struct SsdpDevice {
     pub udn: String,
@@ -27,24 +21,21 @@ pub struct SsdpDevice {
     pub targets: Vec<String>,
 }
 
-/// Run the SSDP advertiser & `M-SEARCH` responder for `devices` until `shutdown_rx` becomes true.
+/// Run the SSDP advertiser & `M-SEARCH` responder for `device` until `shutdown_rx` becomes true.
 pub async fn run_ssdp(
-    devices: Vec<SsdpDevice>,
+    device: SsdpDevice,
     advertise_ip: Ipv4Addr,
     server_header: String,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if devices.is_empty() {
-        return Ok(());
-    }
     let sock = build_multicast_socket(advertise_ip)?;
     let sock = UdpSocket::from_std(sock).map_err(|e| format!("tokio UdpSocket: {e}"))?;
     let mcast_dst = SocketAddr::V4(SSDP_ADDR_V4);
     let host_header = mcast_dst.to_string();
 
-    send_alive_all(&sock, mcast_dst, &host_header, &devices, &server_header).await;
+    send_alive_all(&sock, mcast_dst, &host_header, &device, &server_header).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    send_alive_all(&sock, mcast_dst, &host_header, &devices, &server_header).await;
+    send_alive_all(&sock, mcast_dst, &host_header, &device, &server_header).await;
 
     let mut tick = tokio::time::interval(Duration::from_secs(u64::from(MAX_AGE_SECS) / 3));
     tick.tick().await; // consume immediate tick
@@ -61,7 +52,7 @@ pub async fn run_ssdp(
                 }
             }
             _ = tick.tick() => {
-                send_alive_all(&sock, mcast_dst, &host_header, &devices, &server_header).await;
+                send_alive_all(&sock, mcast_dst, &host_header, &device, &server_header).await;
             }
             recv = sock.recv_from(&mut buf) => {
                 match recv {
@@ -82,19 +73,17 @@ pub async fn run_ssdp(
                                 continue;
                             }
                             last_reply = now;
-                            for dev in &devices {
-                                for target in &dev.targets {
-                                    if search_target_matches(&search.st, target) {
-                                        let usn = format_usn(&dev.udn, target);
-                                        let resp = encode_search_response(
-                                            &dev.location,
-                                            target,
-                                            &usn,
-                                            &server_header,
-                                            MAX_AGE_SECS,
-                                        );
-                                        let _ = sock.send_to(resp.as_bytes(), peer).await;
-                                    }
+                            for target in &device.targets {
+                                if search_target_matches(&search.st, target) {
+                                    let usn = format_usn(&device.udn, target);
+                                    let resp = encode_search_response(
+                                        &device.location,
+                                        target,
+                                        &usn,
+                                        &server_header,
+                                        MAX_AGE_SECS,
+                                    );
+                                    let _ = sock.send_to(resp.as_bytes(), peer).await;
                                 }
                             }
                         }
@@ -107,9 +96,9 @@ pub async fn run_ssdp(
         }
     }
 
-    send_byebye_all(&sock, mcast_dst, &host_header, &devices).await;
+    send_byebye_all(&sock, mcast_dst, &host_header, &device).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    send_byebye_all(&sock, mcast_dst, &host_header, &devices).await;
+    send_byebye_all(&sock, mcast_dst, &host_header, &device).await;
     Ok(())
 }
 
@@ -117,22 +106,20 @@ async fn send_alive_all(
     sock: &UdpSocket,
     mcast_dst: SocketAddr,
     host_header: &str,
-    devices: &[SsdpDevice],
+    device: &SsdpDevice,
     server_header: &str,
 ) {
-    for dev in devices {
-        for target in &dev.targets {
-            let usn = format_usn(&dev.udn, target);
-            let msg = encode_notify_alive(
-                host_header,
-                &dev.location,
-                target,
-                &usn,
-                server_header,
-                MAX_AGE_SECS,
-            );
-            let _ = sock.send_to(msg.as_bytes(), mcast_dst).await;
-        }
+    for target in &device.targets {
+        let usn = format_usn(&device.udn, target);
+        let msg = encode_notify_alive(
+            host_header,
+            &device.location,
+            target,
+            &usn,
+            server_header,
+            MAX_AGE_SECS,
+        );
+        let _ = sock.send_to(msg.as_bytes(), mcast_dst).await;
     }
 }
 
@@ -140,14 +127,12 @@ async fn send_byebye_all(
     sock: &UdpSocket,
     mcast_dst: SocketAddr,
     host_header: &str,
-    devices: &[SsdpDevice],
+    device: &SsdpDevice,
 ) {
-    for dev in devices {
-        for target in &dev.targets {
-            let usn = format_usn(&dev.udn, target);
-            let msg = encode_notify_byebye(host_header, target, &usn);
-            let _ = sock.send_to(msg.as_bytes(), mcast_dst).await;
-        }
+    for target in &device.targets {
+        let usn = format_usn(&device.udn, target);
+        let msg = encode_notify_byebye(host_header, target, &usn);
+        let _ = sock.send_to(msg.as_bytes(), mcast_dst).await;
     }
 }
 

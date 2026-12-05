@@ -1,8 +1,8 @@
 # tacet-endpoint
 
-Turn any Mac, Linux box, or Windows PC (and its USB DAC) into a bit-exact **OpenHome Media + Songcast** network audio endpoint — with optional **UPnP AV / DLNA** compatibility on the same port.
+Turn any Mac, Linux box, or Windows PC (and its USB DAC) into a bit-exact **OpenHome Media + Songcast** network audio endpoint.
 
-Single native Rust binary. Zero `libmpv` or FFmpeg dependencies. Built for [Tacet](https://github.com/nchapman/tacet), Linn Kazoo, Lumin, BubbleUPnP, and any OpenHome or UPnP AV control point.
+Single native Rust binary. Zero `libmpv` or FFmpeg dependencies. Built for [Tacet](https://github.com/nchapman/tacet), Linn Kazoo, Lumin, BubbleUPnP, and other OpenHome control points.
 
 ## Why tacet-endpoint?
 
@@ -11,8 +11,7 @@ Single native Rust binary. Zero `libmpv` or FFmpeg dependencies. Built for [Tace
   - **Linux ALSA**: Direct `hw:` / `plughw:` / `default` (`S16_LE`, `S24_3LE`, `S24_LE`, `S32_LE`, `FLOAT_LE`).
   - **Windows WASAPI**: Exclusive and shared output (`S16`, `S24`, `S32`, `F32`) with `IAudioEndpointVolume`.
 - **OpenHome Media + Songcast multi-room**: Powered by [`openhome-rs`](https://github.com/nchapman/openhome-rs) (`Product:1`, `Playlist:1`, `Info:1`, `Time:1`, `Volume:1`, `Receiver:1`, `Sender:1`). Device-side gapless playlists, live codec/bit-depth/sample-rate metadata, and Songcast leader/follower streaming with closed-loop PI clock-drift compensation.
-- **Optional UPnP AV / DLNA compatibility**: Exposes `MediaRenderer:1` (`AVTransport:1`, `RenderingControl:1`, `ConnectionManager:1`) on `/upnp/description.xml` with its own UDN and `"<Name> (UPnP)"` friendly name, sharing volume and arbitrating the active source cleanly with OpenHome. Disable with `-no-upnp` for pure OpenHome.
-- **Safe defaults**: Explicit `-serve` interface/IP binding, conservative `30%` startup volume in exclusive mode when software-controlled, optional `-controller` IPv4/CIDR allowlist gating both protocols, and network `file://` URI rejection.
+- **Safe defaults**: Explicit `-serve` interface/IP binding, conservative `30%` startup volume in exclusive mode when software-controlled, optional `-controller` IPv4/CIDR allowlist for controller access, and network `file://` URI rejection.
 
 ## Quick start
 
@@ -42,11 +41,10 @@ cargo build --release --bin tacet-endpoint
   -exclusive
 ```
 
-`tacet-endpoint` prints its active discovery URLs on startup and announces both devices over SSDP:
+`tacet-endpoint` announces its OpenHome device over SSDP and prints its description URL on startup, along with the Songcast URI when the sender is enabled:
 
 ```text
 TACET_OPENHOME_URL=http://192.168.1.10:49152/description.xml
-TACET_UPNP_URL=http://192.168.1.10:49152/upnp/description.xml
 TACET_SONGCAST_URL=ohz://239.255.255.250:51972/...
 ```
 
@@ -80,15 +78,15 @@ Without `-serve`, `tacet-endpoint` plays local audio files directly through `tac
 
 ## Scope
 
-- **Does**: Network audio playback (OpenHome `Playlist:1`, Songcast `Receiver:1` / `Sender:1`, UPnP `AVTransport:1`), gapless transitions, hardware/software volume control, and multi-room Songcast grouping.
-- **Does not**: Host a media library / UPnP ContentDirectory server, or decode DSD/WMA/APE/WavPack (those MIME types are intentionally omitted from `GetProtocolInfo` so control points transcode automatically).
+- **Does**: Network audio playback (OpenHome `Playlist:1`, Songcast `Receiver:1` / `Sender:1`), gapless transitions, hardware/software volume control, and multi-room Songcast grouping.
+- **Does not**: Host a media library / UPnP ContentDirectory server, or decode DSD/WMA/APE/WavPack (OpenHome `Playlist:1` omits those MIME types from its `ProtocolInfo` response).
 
 ## Workspace
 
 | Crate | Purpose |
 | --- | --- |
 | [`crates/tacet-audio`](crates/tacet-audio) | Reusable cross-platform audiophile playback engine (embeddable in Rust/Tauri apps). |
-| [`crates/tacet-endpoint`](crates/tacet-endpoint) | OpenHome Media + Songcast + UPnP AV endpoint library and standalone CLI binary. |
+| [`crates/tacet-endpoint`](crates/tacet-endpoint) | OpenHome Media + Songcast endpoint library and standalone CLI binary. |
 
 ## Documentation
 
