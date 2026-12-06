@@ -14,7 +14,9 @@ use bytes::Bytes;
 use openhome_core::DeviceDescription;
 use openhome_core::urn::{DEVICE_SOURCE_1, UPNP_ROOT_DEVICE};
 use openhome_core::xml::encode_device_description;
-use openhome_songcast::{SenderConfig, SongcastSender, SongcastUri, encode_sender_metadata};
+use openhome_songcast::{
+    SenderConfig, SongcastSender, SongcastUri, encode_sender_metadata, sender_channel_addr,
+};
 use tacet_audio::{EngineConfig, is_exclusive_target, validate_target};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -44,6 +46,15 @@ pub struct EndpointConfig {
     pub no_ssdp: bool,
     /// Disable OpenHome `Sender:1` multi-room Songcast leader rebroadcasting.
     pub no_sender: bool,
+    /// Override the IPv4 advertised in SSDP announcements and description/HTTP URLs.
+    /// Defaults to the `-serve` bind IP, or an outbound probe IP for wildcard binds.
+    pub advertise_host: Option<Ipv4Addr>,
+    /// Explicit local IPv4 for the Songcast sender socket bind and the receiver
+    /// interface. Defaults to the `-serve` bind IP.
+    pub songcast_interface: Option<Ipv4Addr>,
+    /// Bind the Songcast sender as a multicast OHM channel instead of unicast,
+    /// advertising `ohm://239.253.<hi>.<lo>:51970` for `sender_channel_addr(channel)`.
+    pub songcast_channel: Option<u16>,
     /// Whether network control points may load `file://` or local filesystem paths.
     /// Defaults to `false` (HTTP/HTTPS URIs only).
     pub allow_local_files: bool,
@@ -67,6 +78,9 @@ impl Default for EndpointConfig {
             uuid: String::new(),
             no_ssdp: false,
             no_sender: false,
+            advertise_host: None,
+            songcast_interface: None,
+            songcast_channel: None,
             allow_local_files: false,
             audio_device: "auto".into(),
             exclusive: false,
@@ -208,6 +222,25 @@ impl RunningEndpoint {
         };
 
         let binding = resolve_listen(&cfg.listen)?;
+        let advertise_ip = cfg.advertise_host.unwrap_or(binding.advertise_ip);
+        let songcast_interface = match cfg.songcast_interface {
+            Some(iface) => {
+                if !iface.is_unspecified() {
+                    let ifaces = if_addrs::get_if_addrs()
+                        .map_err(|e| format!("list network interfaces: {e}"))?;
+                    if !ifaces
+                        .iter()
+                        .any(|i| matches!(i.ip(), IpAddr::V4(v4) if v4 == iface))
+                    {
+                        return Err(format!(
+                            "-songcast-interface {iface} is not assigned to any local interface"
+                        ));
+                    }
+                }
+                iface
+            }
+            None => *binding.bind_addr.ip(),
+        };
         let openhome_udn = resolve_udn(&cfg.uuid)?;
         validate_target(&cfg.audio_device)?;
 
@@ -221,35 +254,40 @@ impl RunningEndpoint {
         let runtime = tokio::runtime::Handle::current();
 
         // Bind optional Songcast Sender before coordinator init.
-        let (sender, sender_uri, sender_metadata) = if !cfg.no_sender {
+        let (sender, sender_uri, sender_metadata, sender_multicast) = if !cfg.no_sender {
+            let (bind_addr, sc_advertise_ip) = match cfg.songcast_channel {
+                Some(channel) => (sender_channel_addr(channel), None),
+                None => (
+                    SocketAddrV4::new(binding.bind_addr.ip().to_owned(), 0),
+                    Some(advertise_ip),
+                ),
+            };
             let sc_sender = SongcastSender::bind(SenderConfig {
-                bind_addr: SocketAddrV4::new(binding.bind_addr.ip().to_owned(), 0),
-                advertise_ip: Some(binding.advertise_ip),
-                interface: *binding.bind_addr.ip(),
+                bind_addr,
+                advertise_ip: sc_advertise_ip,
+                interface: songcast_interface,
                 ..SenderConfig::default()
             })
             .await
             .map_err(|e| format!("bind Songcast sender: {e}"))?;
             let sc_uri = sc_sender.uri();
             let uri_str = sc_uri.to_string();
-            let meta = encode_sender_metadata(
-                &room,
-                &uri_str,
-                matches!(sc_uri, SongcastUri::Multicast(_)),
-                None,
-            );
-            (Some(Arc::new(sc_sender)), Some(uri_str), meta)
+            let sc_multicast = matches!(sc_uri, SongcastUri::Multicast(_));
+            let meta = encode_sender_metadata(&room, &uri_str, sc_multicast, None);
+            (Some(Arc::new(sc_sender)), Some(uri_str), meta, sc_multicast)
         } else {
-            (None, None, String::new())
+            (None, None, String::new(), false)
         };
 
         let (coordinator, channels) = EndpointCoordinator::new(CoordinatorInit {
             room: room.clone(),
             name: name.clone(),
             allow_local_files: cfg.allow_local_files,
-            songcast_interface: *binding.bind_addr.ip(),
+            songcast_interface,
             sender: sender.clone(),
             sender_metadata,
+            sender_zone_uri: sender_uri.clone().unwrap_or_default(),
+            sender_multicast,
             engine_config: EngineConfig {
                 audio_device: cfg.audio_device.clone(),
                 exclusive,
@@ -289,7 +327,7 @@ impl RunningEndpoint {
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
 
-        let base_url = format!("http://{}:{}", binding.advertise_ip, local_addr.port());
+        let base_url = format!("http://{advertise_ip}:{}", local_addr.port());
         let openhome_url = format!("{base_url}/description.xml");
         let server_header = Arc::new(format!(
             "{}/1.0 UPnP/1.1 tacet-endpoint/{}",
@@ -329,7 +367,6 @@ impl RunningEndpoint {
                 targets: oh_targets,
             };
 
-            let advertise_ip = binding.advertise_ip;
             let hdr = (*server_header).clone();
             let rx = shutdown_rx.clone();
             let quiet = cfg.quiet;

@@ -532,6 +532,8 @@ mod tests {
             songcast_interface: Ipv4Addr::LOCALHOST,
             sender: None,
             sender_metadata: String::new(),
+            sender_zone_uri: String::new(),
+            sender_multicast: false,
             engine_config: tacet_audio::EngineConfig {
                 audio_device: "null".into(),
                 ..Default::default()

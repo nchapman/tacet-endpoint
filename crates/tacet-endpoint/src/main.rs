@@ -3,6 +3,7 @@
 //! Accepts both single-dash (`-serve`) and double-dash (`--serve`) flags.
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::process::ExitCode;
 
 use tacet_audio::{
@@ -33,6 +34,9 @@ struct CliArgs {
     uuid: String,
     no_ssdp: bool,
     no_sender: bool,
+    advertise_host: Option<Ipv4Addr>,
+    songcast_interface: Option<Ipv4Addr>,
+    songcast_channel: Option<u16>,
     tracks: Vec<String>,
     help: bool,
 }
@@ -72,6 +76,30 @@ fn parse_args(raw: &[String]) -> Result<CliArgs, String> {
             "exclusive" => out.exclusive = true,
             "no-ssdp" => out.no_ssdp = true,
             "no-sender" => out.no_sender = true,
+            "advertise-host" => {
+                let s = next_val(&mut i, inline_val, "advertise-host")?;
+                let v: Ipv4Addr = s.parse().map_err(|_| {
+                    format!("-advertise-host {s:?}: expected a dotted IPv4 address")
+                })?;
+                if v.is_unspecified() {
+                    return Err("-advertise-host cannot be 0.0.0.0".to_string());
+                }
+                out.advertise_host = Some(v);
+            }
+            "songcast-interface" => {
+                let s = next_val(&mut i, inline_val, "songcast-interface")?;
+                let v: Ipv4Addr = s.parse().map_err(|_| {
+                    format!("-songcast-interface {s:?}: expected a dotted IPv4 address")
+                })?;
+                out.songcast_interface = Some(v);
+            }
+            "songcast-channel" => {
+                let s = next_val(&mut i, inline_val, "songcast-channel")?;
+                let v: u16 = s.parse().map_err(|_| {
+                    format!("-songcast-channel {s:?}: expected an integer from 0 to 65535")
+                })?;
+                out.songcast_channel = Some(v);
+            }
             "device" => out.device = next_val(&mut i, inline_val, "device")?,
             "serve" => out.serve = next_val(&mut i, inline_val, "serve")?,
             "controller" => out.controller = Some(next_val(&mut i, inline_val, "controller")?),
@@ -104,6 +132,11 @@ fn print_usage() {
            -room NAME         OpenHome room name (default: value of -name)\n\
            -name NAME         device friendly name (default \"Tacet Endpoint\")\n\
            -controller CIDR   optional trusted controller IPv4 or LAN CIDR allowlist (comma-separated)\n\
+           -advertise-host IP override advertised IPv4 for SSDP & description URLs (default: bind IP or outbound probe)\n\
+           -songcast-interface IP\n\
+                              IPv4 interface for the Songcast sender bind & receiver (default: -serve bind IP)\n\
+           -songcast-channel N\n\
+                              bind Songcast sender as multicast OHM channel N (ohm:// URI, 0-65535)\n\
            -device ID         output device ID (default \"auto\"; see -list-devices)\n\
            -exclusive         request exclusive hardware output (CoreAudio hog / ALSA hw / WASAPI exclusive)\n\
            -volume 0-100      initial volume\n\
@@ -159,6 +192,9 @@ async fn main() -> ExitCode {
             uuid: args.uuid,
             no_ssdp: args.no_ssdp,
             no_sender: args.no_sender,
+            advertise_host: args.advertise_host,
+            songcast_interface: args.songcast_interface,
+            songcast_channel: args.songcast_channel,
             allow_local_files: false,
             audio_device: if args.device.is_empty() {
                 "auto".into()
@@ -205,9 +241,13 @@ async fn main() -> ExitCode {
         || !args.uuid.is_empty()
         || args.no_ssdp
         || args.no_sender
+        || args.advertise_host.is_some()
+        || args.songcast_interface.is_some()
+        || args.songcast_channel.is_some()
     {
         eprintln!(
-            "tacet-endpoint: -controller, -room, -uuid, -no-ssdp, and -no-sender require -serve"
+            "tacet-endpoint: -controller, -room, -uuid, -no-ssdp, -no-sender, \
+             -advertise-host, -songcast-interface, and -songcast-channel require -serve"
         );
         return ExitCode::from(1);
     }

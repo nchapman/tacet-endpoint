@@ -10,6 +10,9 @@ Both single-dash (`-flag`) and double-dash (`--flag`) forms are supported.
 | `-room ROOM` | value of `-name` | OpenHome `Product:1` room name. |
 | `-name NAME` | `Tacet Endpoint` | OpenHome device name. |
 | `-controller CIDR` | *(allow any LAN peer)* | Optional trusted controller IPv4 address or CIDR allowlist (comma-separated, e.g. `192.168.1.0/24`). |
+| `-advertise-host IP` | `-serve` bind IP, or outbound probe IP for wildcard binds | Override the IPv4 advertised in SSDP announcements and description/HTTP URLs. |
+| `-songcast-interface IP` | `-serve` bind IP | Explicit local IPv4 for the Songcast sender socket bind and the Songcast receiver interface. Must be assigned to a local interface. |
+| `-songcast-channel N` | *(unicast, `ohm://` disabled)* | Bind the Songcast sender as multicast OHM channel `N` (0–65535) instead of unicast; the sender URI becomes `ohm://239.253.<hi>.<lo>:51970`. |
 | `-device ID` | `auto` | Output target: `auto`, `coreaudio/<uid>` (macOS), `alsa/<name>` (Linux), `wasapi/<id>` (Windows), `null`, or `pcm/<path>`. |
 | `-exclusive` | `false` | Request exclusive hardware output (macOS CoreAudio hog mode + physical format switching, Linux ALSA `hw:`, Windows WASAPI Exclusive). |
 | `-volume 0-100` | hardware level, else `30` (exclusive) / `100` (shared) | Initial volume level. |

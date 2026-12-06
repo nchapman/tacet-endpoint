@@ -20,7 +20,7 @@ use openhome_server::{
     ActionResult, EventHub, InfoService, PlaylistService, ProductService, ReceiverService,
     SenderService, TimeService, VolumeService,
 };
-use openhome_songcast::{SongcastSender, SongcastUri};
+use openhome_songcast::{SongcastSender, SongcastUri, encode_sender_metadata};
 use tacet_audio::{EngineConfig, PcmTap, PlaybackEvent, Player};
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
@@ -59,6 +59,10 @@ pub struct CoordinatorInit {
     pub songcast_interface: Ipv4Addr,
     pub sender: Option<Arc<SongcastSender>>,
     pub sender_metadata: String,
+    /// Songcast zone URI advertised in `Sender:1` metadata (re-encoded per track).
+    pub sender_zone_uri: String,
+    /// Whether the Songcast zone URI is multicast (re-encoded per track).
+    pub sender_multicast: bool,
     pub engine_config: EngineConfig,
     pub runtime: tokio::runtime::Handle,
     pub quiet: bool,
@@ -120,6 +124,10 @@ struct CoordinatorState {
     sender_enabled: bool,
     sender_presentation_url: String,
     sender_metadata: String,
+    // Inputs for re-encoding `sender_metadata` when a Playlist track starts.
+    sender_room: String,
+    sender_zone_uri: String,
+    sender_multicast: bool,
     sender_audio: bool,
     sender_status: SenderStatus,
     sender_attributes: String,
@@ -448,7 +456,7 @@ impl EndpointCoordinator {
                 model_info: "Tacet Audiophile Audio Endpoint".into(),
                 model_url: "https://github.com/nchapman/tacet-endpoint".into(),
                 model_image_uri: String::new(),
-                product_room: init.room,
+                product_room: init.room.clone(),
                 product_name: init.name,
                 product_info: "Tacet Endpoint".into(),
                 product_url: String::new(),
@@ -495,6 +503,9 @@ impl EndpointCoordinator {
             sender_enabled,
             sender_presentation_url: String::new(),
             sender_metadata: init.sender_metadata,
+            sender_room: init.room,
+            sender_zone_uri: init.sender_zone_uri,
+            sender_multicast: init.sender_multicast,
             sender_audio: false,
             sender_status: if sender_enabled {
                 SenderStatus::Enabled
@@ -565,6 +576,25 @@ impl EndpointCoordinator {
             if let Some(snap) = registry.state_snapshot(slug) {
                 self.oh_events.notify_snapshot(slug, &snap);
             }
+        }
+    }
+
+    /// Re-encode `Sender:1` metadata for the track about to play, reflecting its
+    /// `<upnp:albumArtURI>` (reverting to no album art when absent or empty).
+    fn refresh_sender_metadata(&self, metadata: &str) {
+        let art = extract_album_art_uri(metadata);
+        let mut st = self.state.lock().unwrap();
+        if !st.sender_enabled {
+            return;
+        }
+        let new_meta = encode_sender_metadata(
+            &st.sender_room,
+            &st.sender_zone_uri,
+            st.sender_multicast,
+            art.as_deref(),
+        );
+        if new_meta != st.sender_metadata {
+            st.sender_metadata = new_meta;
         }
     }
 
@@ -640,6 +670,7 @@ impl EndpointCoordinator {
         if let Some(tap) = self.songcast_tap.lock().unwrap().clone() {
             tap.set_track(entry.uri.clone(), entry.metadata.clone());
         }
+        self.refresh_sender_metadata(&entry.metadata);
 
         match self.player.open_with_id(sid, &entry.uri, false) {
             Ok(()) => {
@@ -916,10 +947,11 @@ impl EndpointCoordinator {
             }
         }
 
-        if let Some((uri, meta)) = tap_track
-            && let Some(tap) = self.songcast_tap.lock().unwrap().clone()
-        {
-            tap.set_track(uri, meta);
+        if let Some((uri, meta)) = tap_track {
+            if let Some(tap) = self.songcast_tap.lock().unwrap().clone() {
+                tap.set_track(uri, meta.clone());
+            }
+            self.refresh_sender_metadata(&meta);
         }
         match follow {
             FollowUp::None => {}
@@ -1099,6 +1131,54 @@ impl EndpointCoordinator {
         self.notify_openhome(&[SLUG_VOLUME]);
         Ok(())
     }
+}
+
+/// Extract the `<upnp:albumArtURI>` text from DIDL-Lite track metadata.
+/// Returns `None` when the element is missing, empty, or self-closing.
+fn extract_album_art_uri(metadata: &str) -> Option<String> {
+    const TAG: &str = "<upnp:albumArtURI";
+    const CLOSE: &str = "</upnp:albumArtURI>";
+    let start = metadata.find(TAG)?;
+    let after = &metadata[start + TAG.len()..];
+    // The open tag must end the element name: `<upnp:albumArtURI>` or
+    // `<upnp:albumArtURI attr="...">`, never e.g. `<upnp:albumArtURIxyz>`.
+    match after.as_bytes().first() {
+        Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') => {}
+        _ => return None,
+    }
+    let gt = after.find('>')?;
+    let inner = &after[gt + 1..];
+    let end = inner.find(CLOSE)?;
+    let art = unescape_xml(inner[..end].trim());
+    if art.is_empty() { None } else { Some(art) }
+}
+
+/// Decode the five predefined XML entities so a re-encoded URI round-trips exactly.
+/// Unknown entities and bare `&` are copied verbatim.
+fn unescape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let after = &rest[1..];
+        let (entity, consumed) = match after.split_once(';') {
+            Some(("amp", _)) => ("&", 5),
+            Some(("lt", _)) => ("<", 4),
+            Some(("gt", _)) => (">", 4),
+            Some(("quot", _)) => ("\"", 6),
+            Some(("apos", _)) => ("'", 6),
+            _ => {
+                out.push('&');
+                rest = after;
+                continue;
+            }
+        };
+        out.push_str(entity);
+        rest = &after[consumed - 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_http_uri(uri: &str) -> bool {
@@ -1924,6 +2004,8 @@ mod tests {
             songcast_interface: Ipv4Addr::LOCALHOST,
             sender: None,
             sender_metadata: String::new(),
+            sender_zone_uri: String::new(),
+            sender_multicast: false,
             engine_config: EngineConfig {
                 audio_device: "null".into(),
                 ..Default::default()
@@ -1964,6 +2046,162 @@ mod tests {
                 "{invalidate}"
             );
         }
+    }
+
+    async fn coordinator_with_sender_metadata() -> Arc<EndpointCoordinator> {
+        let zone_uri = "ohz://239.255.255.250:51972/uuid:1";
+        let initial = encode_sender_metadata("Kitchen", zone_uri, true, None);
+        let sender = SongcastSender::bind(openhome_songcast::SenderConfig {
+            bind_addr: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            advertise_ip: Some(Ipv4Addr::LOCALHOST),
+            interface: Ipv4Addr::LOCALHOST,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (coordinator, _channels) = EndpointCoordinator::new(CoordinatorInit {
+            room: "Kitchen".into(),
+            name: "Endpoint".into(),
+            allow_local_files: false,
+            songcast_interface: Ipv4Addr::LOCALHOST,
+            sender: Some(Arc::new(sender)),
+            sender_metadata: initial.clone(),
+            sender_zone_uri: zone_uri.into(),
+            sender_multicast: true,
+            engine_config: EngineConfig {
+                audio_device: "null".into(),
+                ..Default::default()
+            },
+            runtime: tokio::runtime::Handle::current(),
+            quiet: true,
+        })
+        .unwrap();
+        assert_eq!(SenderService::metadata(&*coordinator), initial);
+        coordinator
+    }
+
+    #[test]
+    fn extract_album_art_uri_parses_didl_metadata() {
+        // Plain element.
+        assert_eq!(
+            extract_album_art_uri(
+                "<DIDL-Lite><item><upnp:albumArtURI>http://art.example/a.png</upnp:albumArtURI></item></DIDL-Lite>"
+            )
+            .as_deref(),
+            Some("http://art.example/a.png")
+        );
+        // Attributes on the open tag.
+        assert_eq!(
+            extract_album_art_uri(
+                r#"<upnp:albumArtURI dlna:profileID="PNG_YT">http://art.example/b.png</upnp:albumArtURI>"#
+            )
+            .as_deref(),
+            Some("http://art.example/b.png")
+        );
+        // Predefined entities are decoded.
+        assert_eq!(
+            extract_album_art_uri(
+                "<upnp:albumArtURI>http://a.example/x?a=1&amp;b=2</upnp:albumArtURI>"
+            )
+            .as_deref(),
+            Some("http://a.example/x?a=1&b=2")
+        );
+        // Missing element.
+        assert_eq!(
+            extract_album_art_uri("<DIDL-Lite><dc:title>x</dc:title></DIDL-Lite>"),
+            None
+        );
+        // Empty or whitespace-only element.
+        assert_eq!(
+            extract_album_art_uri("<upnp:albumArtURI></upnp:albumArtURI>"),
+            None
+        );
+        assert_eq!(
+            extract_album_art_uri("<upnp:albumArtURI>  </upnp:albumArtURI>"),
+            None
+        );
+        // Unclosed element.
+        assert_eq!(
+            extract_album_art_uri("<upnp:albumArtURI>http://art.example/a.png"),
+            None
+        );
+        // Close tag without an open tag.
+        assert_eq!(extract_album_art_uri("</upnp:albumArtURI>"), None);
+        // A similarly-named element must not match.
+        assert_eq!(
+            extract_album_art_uri(
+                "<upnp:albumArtURIExtended>http://art.example/a.png</upnp:albumArtURIExtended>"
+            ),
+            None
+        );
+        // The first albumArtURI wins.
+        assert_eq!(
+            extract_album_art_uri(
+                "<upnp:albumArtURI>http://first.example</upnp:albumArtURI><upnp:albumArtURI>http://second.example</upnp:albumArtURI>"
+            )
+            .as_deref(),
+            Some("http://first.example")
+        );
+    }
+
+    #[test]
+    fn unescape_xml_round_trips_predefined_entities() {
+        assert_eq!(unescape_xml("a&amp;b"), "a&b");
+        assert_eq!(
+            unescape_xml("&lt;a&gt; &quot;q&quot; &apos;s&apos;"),
+            "<a> \"q\" 's'"
+        );
+        assert_eq!(unescape_xml("&unknown; & &amp"), "&unknown; & &amp");
+        assert_eq!(unescape_xml("plain"), "plain");
+    }
+
+    #[tokio::test]
+    async fn sender_metadata_tracks_album_art_of_playing_track() {
+        let coordinator = coordinator_with_sender_metadata().await;
+        let no_art = SenderService::metadata(&*coordinator);
+        assert!(!no_art.contains("upnp:albumArtURI"));
+
+        let with_art = "<DIDL-Lite xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+            .to_string()
+            + "<item id=\"3\"><dc:title>Song</dc:title>"
+            + "<upnp:albumArtURI>http://art.example/cover.png?a=1&amp;b=2</upnp:albumArtURI>"
+            + "</item></DIDL-Lite>";
+        coordinator.refresh_sender_metadata(&with_art);
+        let meta = SenderService::metadata(&*coordinator);
+        assert!(
+            meta.contains(
+                "<upnp:albumArtURI>http://art.example/cover.png?a=1&amp;b=2</upnp:albumArtURI>"
+            ),
+            "{meta}"
+        );
+        // Title, zone URI, and multicast flag are preserved from startup.
+        assert!(meta.contains("<dc:title>Kitchen</dc:title>"), "{meta}");
+        assert!(
+            meta.contains("ohz://239.255.255.250:51972/uuid:1"),
+            "{meta}"
+        );
+        assert!(meta.contains("ohz:*:*:m"), "{meta}");
+
+        // A track without album art reverts to no album art.
+        coordinator.refresh_sender_metadata(
+            "<DIDL-Lite><item><dc:title>Other</dc:title></item></DIDL-Lite>",
+        );
+        assert_eq!(SenderService::metadata(&*coordinator), no_art);
+
+        // Empty album art also reverts.
+        coordinator.refresh_sender_metadata(&with_art);
+        coordinator.refresh_sender_metadata("<upnp:albumArtURI></upnp:albumArtURI>");
+        assert_eq!(SenderService::metadata(&*coordinator), no_art);
+    }
+
+    #[tokio::test]
+    async fn sender_metadata_is_untouched_when_sender_disabled() {
+        let coordinator = coordinator();
+        let before = SenderService::metadata(&*coordinator);
+        coordinator.refresh_sender_metadata(
+            "<upnp:albumArtURI>http://art.example/a.png</upnp:albumArtURI>",
+        );
+        assert_eq!(SenderService::metadata(&*coordinator), before);
     }
 
     #[tokio::test]

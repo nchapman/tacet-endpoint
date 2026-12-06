@@ -91,6 +91,28 @@ fn invalid_invocations_report_the_problem() {
             "cannot be combined",
         ),
         (&["--no-sender"], "require -serve"),
+        (&["--advertise-host=192.168.1.5"], "require -serve"),
+        (&["--songcast-channel=1"], "require -serve"),
+        (
+            &["--advertise-host=not-an-ip", "-serve", "127.0.0.1:0"],
+            "advertise-host",
+        ),
+        (
+            &["--advertise-host=0.0.0.0", "-serve", "127.0.0.1:0"],
+            "advertise-host",
+        ),
+        (
+            &["--songcast-interface=999.1.1.1", "-serve", "127.0.0.1:0"],
+            "songcast-interface",
+        ),
+        (
+            &["--songcast-channel=65536", "-serve", "127.0.0.1:0"],
+            "songcast-channel",
+        ),
+        (
+            &["--songcast-channel=abc", "-serve", "127.0.0.1:0"],
+            "songcast-channel",
+        ),
         (
             &["-device", "unknown-output", "track.wav"],
             "unknown-output",

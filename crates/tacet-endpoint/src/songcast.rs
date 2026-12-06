@@ -43,17 +43,59 @@ struct TapState {
     last_fmt: Option<AudioFormat>,
 }
 
+/// Tracks the audio burst currently being rebroadcast so the sender can announce
+/// discontinuities. A new burst (following a `HALT`, or carrying a different sample
+/// rate / channel count / bit depth than the previous burst) triggers
+/// [`SongcastSender::stream_interrupted`] before its first audio packet, matching
+/// `ohPipeline`'s `StreamInterrupted` semantics: frame counter +250 and history
+/// cleared so followers resync instead of requesting stale frames.
+struct BurstTracker {
+    /// Transport signature of the last sent burst; fields beyond rate/channels/depth
+    /// (codec name, lossless flag, total samples) are per-track metadata, not discontinuities.
+    last_key: Option<(u32, u8, u8)>,
+    halted: bool,
+}
+
+impl BurstTracker {
+    fn new() -> Self {
+        Self {
+            last_key: None,
+            halted: false,
+        }
+    }
+
+    /// Record a sent HALT packet; the next audio packet starts a new burst.
+    fn halt(&mut self) {
+        self.halted = true;
+    }
+
+    /// Record an outgoing audio packet in `fmt`, returning true when a
+    /// `stream_interrupted()` call must precede sending it.
+    fn on_audio(&mut self, fmt: &AudioFormat) -> bool {
+        let key = (fmt.sample_rate, fmt.channels, fmt.bit_depth);
+        let interrupt = self.halted || self.last_key.is_some_and(|last| last != key);
+        self.last_key = Some(key);
+        self.halted = false;
+        interrupt
+    }
+}
+
 impl SongcastTap {
     pub fn new(sender: Arc<SongcastSender>, runtime: tokio::runtime::Handle) -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<TapCmd>();
         let sender_bg = Arc::clone(&sender);
         runtime.spawn(async move {
+            let mut burst = BurstTracker::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     TapCmd::Audio { fmt, payload } => {
+                        if burst.on_audio(&fmt) {
+                            sender_bg.stream_interrupted();
+                        }
                         let _ = sender_bg.send_audio(&fmt, payload, false).await;
                     }
                     TapCmd::Halt { fmt } => {
+                        burst.halt();
                         let _ = sender_bg.send_audio(&fmt, Vec::new(), true).await;
                     }
                     TapCmd::SetTrack { uri, metadata } => {
@@ -560,6 +602,68 @@ mod tests {
     use openhome_songcast::{AudioFlags, OhmAudio};
     use std::cell::Cell;
     use tokio_mpsc::error::TryRecvError;
+
+    fn fmt(sample_rate: u32, channels: u8, bit_depth: u8) -> AudioFormat {
+        AudioFormat {
+            sample_rate,
+            bit_depth,
+            channels,
+            bit_rate: 0,
+            lossless: false,
+            codec: "PCM".into(),
+            volume_offset: 0,
+            samples_total: 0,
+        }
+    }
+
+    #[test]
+    fn first_burst_never_interrupts() {
+        let mut t = BurstTracker::new();
+        assert!(!t.on_audio(&fmt(48_000, 2, 16)));
+        assert!(!t.on_audio(&fmt(48_000, 2, 16)));
+    }
+
+    #[test]
+    fn audio_after_halt_interrupts_only_first_packet() {
+        let mut t = BurstTracker::new();
+        assert!(!t.on_audio(&fmt(48_000, 2, 16)));
+        t.halt();
+        assert!(t.on_audio(&fmt(48_000, 2, 16)));
+        assert!(!t.on_audio(&fmt(48_000, 2, 16)));
+    }
+
+    #[test]
+    fn halt_then_changed_format_interrupts() {
+        let mut t = BurstTracker::new();
+        assert!(!t.on_audio(&fmt(44_100, 2, 16)));
+        t.halt();
+        assert!(t.on_audio(&fmt(48_000, 2, 24)));
+    }
+
+    #[test]
+    fn transport_format_change_without_halt_interrupts() {
+        let mut t = BurstTracker::new();
+        assert!(!t.on_audio(&fmt(48_000, 2, 16)));
+        assert!(t.on_audio(&fmt(96_000, 2, 16)), "sample rate change");
+        assert!(!t.on_audio(&fmt(96_000, 2, 16)));
+        assert!(t.on_audio(&fmt(96_000, 1, 16)), "channel change");
+        assert!(t.on_audio(&fmt(96_000, 1, 24)), "bit depth change");
+    }
+
+    #[test]
+    fn per_track_metadata_only_changes_do_not_interrupt() {
+        let a = fmt(48_000, 2, 16);
+        let mut b = a.clone();
+        b.codec = "flac".into();
+        b.lossless = true;
+        b.samples_total = 123_456;
+        let mut t = BurstTracker::new();
+        assert!(!t.on_audio(&a));
+        assert!(!t.on_audio(&b));
+        t.halt();
+        assert!(t.on_audio(&a));
+        assert!(!t.on_audio(&a));
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Failure {
